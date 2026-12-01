@@ -444,9 +444,7 @@ impl ZaloGuiApp {
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.allow_quit = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            std::process::exit(0);
+                            self.quit_app(ctx);
                         }
                     });
             });
@@ -1241,6 +1239,16 @@ impl ZaloGuiApp {
                                                             render_toggle_switch(ui, &mut self.settings.autostart_on_boot, pal);
                                                         });
                                                     });
+                                                    ui.add_space(8.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new("Thu nhỏ xuống khay hệ thống khi đóng cửa sổ").color(pal.text_primary).size(13.2));
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if render_toggle_switch(ui, &mut self.settings.minimize_to_tray, pal).changed() {
+                                                                self.settings.save();
+                                                            }
+                                                        });
+                                                    });
+                                                    ui.label(RichText::new("Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)").color(pal.text_secondary).size(11.5));
                                                     ui.add_space(8.0);
                                                     ui.horizontal(|ui| {
                                                         ui.label(RichText::new("Ghi nhớ tài khoản đăng nhập lần trước").color(pal.text_primary).size(13.2));
@@ -2266,6 +2274,55 @@ impl ZaloGuiApp {
                                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                             render_toggle_switch(ui, &mut self.settings.play_notification_sound, pal);
                                                         });
+                                                    });
+                                                });
+                                            ui.add_space(16.0);
+
+                                            ui.label(RichText::new("Bong bóng chat ở khay hệ thống").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(2.0);
+                                            ui.label(RichText::new("Chọn cách hiển thị thông báo nổi khi có tin nhắn mới ở khay hệ thống").color(pal.text_secondary).size(12.2));
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(14.0, 10.0))
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.set_min_width(inner_w - 28.0);
+                                                        for (idx, mode) in [
+                                                            crate::tray::TrayBubbleMode::Full,
+                                                            crate::tray::TrayBubbleMode::Simple,
+                                                            crate::tray::TrayBubbleMode::Off,
+                                                        ]
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        {
+                                                            if idx > 0 {
+                                                                ui.add_space(8.0);
+                                                            }
+                                                            let resp = ui.radio_value(
+                                                                &mut self.settings.tray_bubble_mode,
+                                                                mode,
+                                                                RichText::new(mode.label())
+                                                                    .color(pal.text_primary)
+                                                                    .size(13.2),
+                                                            );
+                                                            ui.horizontal(|ui| {
+                                                                ui.add_space(22.0);
+                                                                ui.label(
+                                                                    RichText::new(mode.description())
+                                                                        .color(pal.text_secondary)
+                                                                        .size(11.6),
+                                                                );
+                                                            });
+                                                            if resp.changed() {
+                                                                if mode == crate::tray::TrayBubbleMode::Off {
+                                                                    self.tray_bubble = None;
+                                                                }
+                                                                self.settings.save();
+                                                            }
+                                                        }
                                                     });
                                                 });
                                         }

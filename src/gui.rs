@@ -315,6 +315,7 @@ struct AppSettings {
     show_all_contacts: bool,
     language: String,
     autostart_on_boot: bool,
+    minimize_to_tray: bool,
     remember_login: bool,
     download_dir: String,
     // 2. Quyền riêng tư
@@ -336,6 +337,7 @@ struct AppSettings {
     // 4. Thông báo
     enable_notifications: bool,
     play_notification_sound: bool,
+    tray_bubble_mode: crate::tray::TrayBubbleMode,
     // 5. Tin nhắn
     quick_messages_enabled: bool,
     hidden_chat_pin_enabled: bool,
@@ -382,6 +384,7 @@ impl Default for AppSettings {
             show_all_contacts: false,
             language: "Tiếng Việt".into(),
             autostart_on_boot: true,
+            minimize_to_tray: true,
             remember_login: true,
             download_dir: default_dl,
             show_birthday: "Không hiện".into(),
@@ -400,6 +403,7 @@ impl Default for AppSettings {
             use_avatar_as_wallpaper: false,
             enable_notifications: true,
             play_notification_sound: false,
+            tray_bubble_mode: crate::tray::TrayBubbleMode::Full,
             quick_messages_enabled: true,
             hidden_chat_pin_enabled: true,
             split_priority_inbox: false,
@@ -457,6 +461,13 @@ impl QuoteJump {
         }
         crate::message_navigation::unique_reference_index(messages, &self.reference)
     }
+}
+
+/// Active floating tray notification bubble shown near the system tray on incoming messages.
+struct TrayBubbleState {
+    content: crate::tray::TrayBubbleContent,
+    shown_at: std::time::Instant,
+    hovered: bool,
 }
 
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
@@ -566,6 +577,9 @@ pub struct ZaloGuiApp {
     checking_friend_status: HashSet<String>,
     user_online_map: HashMap<String, (bool, String)>,
     allow_quit: bool,
+    tray: crate::tray::SystemTray,
+    is_minimized_to_tray: bool,
+    tray_bubble: Option<TrayBubbleState>,
     settings_modal_open: bool,
     settings_tab: SettingsTab,
     notification_authorization: crate::native_notifications::AuthorizationState,
@@ -807,6 +821,12 @@ impl ZaloGuiApp {
             checking_friend_status: HashSet::new(),
             user_online_map: HashMap::new(),
             allow_quit: false,
+            tray: crate::tray::SystemTray::start(
+                cc.egui_ctx.clone(),
+                crate::gui::theme::load_app_icon().map(|ic| (ic.rgba, ic.width, ic.height)),
+            ),
+            is_minimized_to_tray: false,
+            tray_bubble: None,
             settings_modal_open: false,
             settings_tab: SettingsTab::General,
             notification_authorization: Default::default(),
@@ -1001,7 +1021,9 @@ impl ZaloGuiApp {
                             .map(|t| t.id.clone())
                             .unwrap_or_default();
                         let is_focused = ctx.input(|i| i.focused);
+                        let is_background = !is_focused || self.is_minimized_to_tray;
                         let mut new_incoming_alert = false;
+                        let mut latest_incoming: Option<(String, String, String)> = None;
 
                         let now_ts = crate::login::unix_now() as i64;
                         for mut nt in updates {
@@ -1043,13 +1065,34 @@ impl ZaloGuiApp {
                                         .take(added)
                                         .filter(|m| !m.is_outgoing)
                                         .count();
-                                    if inc_cnt > 0 && (existing.id != active_tid || !is_focused) {
+                                    if inc_cnt > 0
+                                        && (existing.id != active_tid || is_background)
+                                    {
                                         *self
                                             .unread_counts
                                             .entry(existing.id.clone())
                                             .or_insert(0) += inc_cnt;
                                         if !is_thread_muted {
                                             new_incoming_alert = true;
+                                            if let Some(last_msg) = existing
+                                                .messages
+                                                .iter()
+                                                .rev()
+                                                .take(added)
+                                                .find(|m| !m.is_outgoing)
+                                            {
+                                                let sender_label = if !existing.name.trim().is_empty()
+                                                {
+                                                    existing.name.clone()
+                                                } else {
+                                                    last_msg.sender.clone()
+                                                };
+                                                latest_incoming = Some((
+                                                    existing.id.clone(),
+                                                    sender_label,
+                                                    last_msg.text.clone(),
+                                                ));
+                                            }
                                         }
                                     }
                                     if existing.id == self.chat_render_window.0 {
@@ -1075,10 +1118,25 @@ impl ZaloGuiApp {
                                 "ctdozlite".to_string()
                             };
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-                            if !is_focused {
+                            if is_background {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                                     egui::UserAttentionType::Informational,
                                 ));
+                                let (tid, sender, preview) = latest_incoming.unwrap_or_default();
+                                if let Some(content) = crate::tray::build_tray_bubble_payload(
+                                    self.settings.tray_bubble_mode,
+                                    self.settings.enable_notifications,
+                                    total_unread,
+                                    &sender,
+                                    &preview,
+                                    &tid,
+                                ) {
+                                    self.tray_bubble = Some(TrayBubbleState {
+                                        content,
+                                        shown_at: std::time::Instant::now(),
+                                        hovered: false,
+                                    });
+                                }
                             }
                         }
                         crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
@@ -1657,9 +1715,7 @@ impl ZaloGuiApp {
                 GuiEvent::UpdateAppliedAndRestarting(ver) => {
                     self.update_downloading = false;
                     self.show_toast(format!("✅ Đã cập nhật lên v{ver} — Đang khởi động lại…"));
-                    self.allow_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    std::process::exit(0);
+                    self.quit_app(ctx);
                 }
                 GuiEvent::SocialProfileLoaded(res) => {
                     self.feed_loading_profile = false;
@@ -1827,14 +1883,32 @@ impl ZaloGuiApp {
 
 impl eframe::App for ZaloGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q))
-            || ctx.input(|i| i.viewport().close_requested())
-        {
-            self.allow_quit = true;
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::EndCall);
+        self.poll_tray_commands(ctx);
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q)) {
+            self.quit_app(ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            match crate::tray::resolve_close_action(self.settings.minimize_to_tray, self.allow_quit)
+            {
+                crate::tray::CloseAction::MinimizeToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.minimize_to_tray(ctx);
+                }
+                crate::tray::CloseAction::Quit => {
+                    self.quit_app(ctx);
+                }
             }
-            std::process::exit(0);
+        }
+        if self.is_minimized_to_tray {
+            if ctx.input(|i| i.focused) {
+                self.is_minimized_to_tray = false;
+                self.tray_bubble = None;
+            } else {
+                // Keep a lightweight repaint cadence while hidden so worker events and tray
+                // clicks are serviced promptly without busy-spinning.
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
         }
         if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(Key::P)) {
             self.settings_modal_open = true;
@@ -2032,6 +2106,11 @@ impl eframe::App for ZaloGuiApp {
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
         self.render_update_notification_modal(ctx, &pal);
 
+        // Keep window badge and system tray tooltip/icon synchronized even while hidden.
+        self.sync_tray_unread_state(ctx);
+        // Render floating tray chat bubble or simple count notice according to user settings.
+        self.render_tray_bubble_viewport(ctx, &pal);
+
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             let screen = ctx.screen_rect();
             ctx.layer_painter(egui::LayerId::new(
@@ -2047,6 +2126,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray.shutdown();
         std::process::exit(0);
     }
 }
@@ -2056,6 +2136,266 @@ impl eframe::App for ZaloGuiApp {
 // ---------------------------------------------------------------------------
 
 impl ZaloGuiApp {
+    fn minimize_to_tray(&mut self, ctx: &egui::Context) {
+        self.is_minimized_to_tray = true;
+        if self.tray.is_active() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            // Fall back to taskbar/Dock minimize when no OS tray backend is available so the
+            // user can always bring the window back.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.is_minimized_to_tray = false;
+        self.tray_bubble = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    pub(super) fn quit_app(&mut self, ctx: &egui::Context) {
+        self.allow_quit = true;
+        self.tray_bubble = None;
+        self.tray.shutdown();
+        self.settings.save();
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::EndCall);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        std::process::exit(0);
+    }
+
+    fn poll_tray_commands(&mut self, ctx: &egui::Context) {
+        while let Some(cmd) = self.tray.poll_command() {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow => self.restore_from_tray(ctx),
+                crate::tray::TrayCommand::Quit => self.quit_app(ctx),
+            }
+        }
+    }
+
+    fn sync_tray_unread_state(&mut self, ctx: &egui::Context) {
+        let total_unread: usize = self.unread_counts.values().sum();
+        if self.last_synced_icon_unread != Some(total_unread) {
+            self.last_synced_icon_unread = Some(total_unread);
+            let badge_icon = crate::gui::theme::load_app_icon_with_badge(total_unread);
+            if let Some(icon) = badge_icon {
+                self.tray.update_unread(
+                    total_unread,
+                    Some((icon.rgba.clone(), icon.width, icon.height)),
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+            } else {
+                self.tray.update_unread(total_unread, None);
+            }
+        }
+    }
+
+    fn render_tray_bubble_viewport(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.settings.enable_notifications
+            || self.settings.tray_bubble_mode == crate::tray::TrayBubbleMode::Off
+        {
+            self.tray_bubble = None;
+            return;
+        }
+
+        let Some(bubble) = self.tray_bubble.as_mut() else {
+            return;
+        };
+
+        let lifetime = match bubble.content {
+            crate::tray::TrayBubbleContent::Simple { .. } => std::time::Duration::from_secs(5),
+            crate::tray::TrayBubbleContent::Full { .. } => std::time::Duration::from_secs(8),
+        };
+        if !bubble.hovered && bubble.shown_at.elapsed() >= lifetime {
+            self.tray_bubble = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+        let content = bubble.content.clone();
+        let win_size = crate::tray::tray_bubble_window_size(&content);
+        let monitor_size = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map(|v| [v.x, v.y]);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("ctdozlite")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_inner_size(win_size);
+        if let Some(pos) = crate::tray::tray_bubble_position(monitor_size, win_size) {
+            builder = builder.with_position(pos);
+        }
+
+        let viewport_id = egui::ViewportId::from_hash_of("zalo_tray_notification_bubble");
+        let mut clicked_open = false;
+        let mut clicked_dismiss = false;
+        let mut is_hovered = false;
+
+        ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                clicked_dismiss = true;
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.primary))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(12.0, 9.0)),
+                )
+                .show(vp_ctx, |ui| {
+                    let full_rect = ui.max_rect();
+                    is_hovered = vp_ctx.input(|i| i.pointer.hover_pos().is_some());
+
+                    match &content {
+                        crate::tray::TrayBubbleContent::Simple { text, .. } => {
+                            ui.horizontal_centered(|ui| {
+                                ui.label(
+                                    RichText::new(lucide::BELL)
+                                        .size(14.0)
+                                        .color(pal.primary_hover),
+                                );
+                                ui.add_space(4.0);
+                                let text_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if text_resp.clicked() {
+                                    clicked_open = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let close_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lucide::X)
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if close_btn.clicked() {
+                                        clicked_dismiss = true;
+                                    }
+                                });
+                            });
+                        }
+                        crate::tray::TrayBubbleContent::Full {
+                            unread_total,
+                            sender_name,
+                            preview,
+                            ..
+                        } => {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(lucide::MESSAGE_SQUARE)
+                                            .size(13.5)
+                                            .color(pal.primary_hover),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(truncate_chars(sender_name, 24))
+                                            .size(13.2)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let close_btn = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lucide::X)
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if close_btn.clicked() {
+                                            clicked_dismiss = true;
+                                        }
+                                        if *unread_total > 0 {
+                                            egui::Frame::none()
+                                                .fill(pal.primary)
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(6.0, 1.5))
+                                                .show(ui, |ui| {
+                                                    let badge = if *unread_total > 99 {
+                                                        "99+".to_string()
+                                                    } else {
+                                                        unread_total.to_string()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(badge)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                });
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                let body_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(truncate_chars(preview, 72))
+                                                .size(12.2)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .wrap()
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if body_resp.clicked() {
+                                    clicked_open = true;
+                                }
+                            });
+                        }
+                    }
+
+                    // Clicking any non-button area of the bubble also restores the main window.
+                    if !clicked_dismiss
+                        && vp_ctx.input(|i| i.pointer.primary_clicked())
+                        && vp_ctx
+                            .input(|i| i.pointer.interact_pos())
+                            .map(|p| full_rect.contains(p))
+                            .unwrap_or(false)
+                    {
+                        clicked_open = true;
+                    }
+                });
+        });
+
+        if let Some(b) = self.tray_bubble.as_mut() {
+            b.hovered = is_hovered;
+        }
+        if clicked_dismiss {
+            self.tray_bubble = None;
+        } else if clicked_open {
+            if let Some(tid) = content.thread_id() {
+                if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
+                    self.selected_thread_index = idx;
+                    self.unread_counts.remove(tid);
+                }
+            }
+            self.restore_from_tray(ctx);
+        }
+    }
+
     fn handle_frameless_resize(ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             return;
@@ -2107,12 +2447,6 @@ impl ZaloGuiApp {
     fn render_custom_title_bar(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let total_unread: usize = self.unread_counts.values().sum();
-        if self.last_synced_icon_unread != Some(total_unread) {
-            self.last_synced_icon_unread = Some(total_unread);
-            if let Some(icon) = crate::gui::theme::load_app_icon_with_badge(total_unread) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
-            }
-        }
 
         egui::TopBottomPanel::top("custom_title_bar")
             .exact_height(32.0)
@@ -2221,14 +2555,24 @@ impl ZaloGuiApp {
                             [Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)],
                             Stroke::new(1.4_f32, close_fg),
                         );
-                        let close_resp = close_resp.on_hover_text("Đóng ứng dụng (Ctrl+Q)");
+                        let close_tip = if self.settings.minimize_to_tray {
+                            "Thu nhỏ xuống khay hệ thống (Ctrl+Q để thoát hẳn)"
+                        } else {
+                            "Đóng ứng dụng (Ctrl+Q)"
+                        };
+                        let close_resp = close_resp.on_hover_text(close_tip);
                         if close_resp.clicked() || close_resp.secondary_clicked() {
-                            self.allow_quit = true;
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::EndCall);
+                            match crate::tray::resolve_close_action(
+                                self.settings.minimize_to_tray,
+                                self.allow_quit,
+                            ) {
+                                crate::tray::CloseAction::MinimizeToTray => {
+                                    self.minimize_to_tray(ctx);
+                                }
+                                crate::tray::CloseAction::Quit => {
+                                    self.quit_app(ctx);
+                                }
                             }
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            std::process::exit(0);
                         }
 
                         // Maximize / Restore Button (46x32)
@@ -2727,5 +3071,22 @@ mod tests {
 
         let failed = phone_sync_completion_message(0, 0, false, Some("network"));
         assert!(failed.contains("Đồng bộ thất bại: network"));
+    }
+
+    #[test]
+    fn app_settings_tray_options_default_and_roundtrip() {
+        let legacy: super::AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.minimize_to_tray);
+        assert_eq!(legacy.tray_bubble_mode, crate::tray::TrayBubbleMode::Full);
+
+        let updated = super::AppSettings {
+            minimize_to_tray: false,
+            tray_bubble_mode: crate::tray::TrayBubbleMode::Simple,
+            ..super::AppSettings::default()
+        };
+        let json = serde_json::to_string(&updated).unwrap();
+        let parsed: super::AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.minimize_to_tray);
+        assert_eq!(parsed.tray_bubble_mode, crate::tray::TrayBubbleMode::Simple);
     }
 }
