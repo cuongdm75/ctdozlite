@@ -435,11 +435,8 @@ mod platform {
 
     fn copy_wide_into(s: &str, dst: &mut [u16]) {
         dst.fill(0);
-        for (slot, ch) in dst
-            .iter_mut()
-            .take(dst.len().saturating_sub(1))
-            .zip(s.encode_utf16())
-        {
+        let max_len = dst.len().saturating_sub(1);
+        for (slot, ch) in dst.iter_mut().take(max_len).zip(s.encode_utf16()) {
             *slot = ch;
         }
     }
