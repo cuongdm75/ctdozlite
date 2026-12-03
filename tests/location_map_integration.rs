@@ -830,21 +830,23 @@ mod location_unit_tests {
 
 #[test]
 fn wire_location_skips_invalid_href_and_uses_map_url_alias() {
-    let raw_content = serde_json::json!({
-        "href": "not a URL",
-        "mapUrl": "https://www.google.com/maps?q=21.028511,105.854165",
-        "title": "Hồ Gươm"
-    });
-    let raw_msg = serde_json::json!({ "msgType": "chat.location" });
-    let loc = zalo_rust::location::extract_location_from_wire(
-        Some(&raw_content),
-        &raw_msg,
-        "chat.location",
-    )
-    .expect("should recover coordinates from mapUrl when href is invalid");
-    assert!((loc.lat - 21.028511).abs() < 1e-6);
-    assert!((loc.lon - 105.854165).abs() < 1e-6);
-    assert_eq!(loc.label.as_deref(), Some("Hồ Gươm"));
+    for bad_href in ["not a URL", "https://", "http://"] {
+        let raw_content = serde_json::json!({
+            "href": bad_href,
+            "mapUrl": "https://www.google.com/maps?q=21.028511,105.854165",
+            "title": "Hồ Gươm"
+        });
+        let raw_msg = serde_json::json!({ "msgType": "chat.location" });
+        let loc = zalo_rust::location::extract_location_from_wire(
+            Some(&raw_content),
+            &raw_msg,
+            "chat.location",
+        )
+        .expect("should recover coordinates from mapUrl when href is invalid");
+        assert!((loc.lat - 21.028511).abs() < 1e-6);
+        assert!((loc.lon - 105.854165).abs() < 1e-6);
+        assert_eq!(loc.label.as_deref(), Some("Hồ Gươm"));
+    }
 }
 
 #[tokio::test]

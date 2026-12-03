@@ -999,8 +999,12 @@ fn pick_http_url(obj: &Value, keys: &[&str]) -> Option<String> {
     for &key in keys {
         if let Some(s) = obj.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
-            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                return Some(trimmed.to_string());
+            if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+                if matches!(parsed.scheme(), "http" | "https")
+                    && parsed.host_str().is_some_and(|h| !h.is_empty())
+                {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }

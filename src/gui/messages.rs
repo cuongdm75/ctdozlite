@@ -2829,7 +2829,10 @@ pub(super) fn render_message_body(
 
     // Compact structured cards for Location, Contact, Poll/Vote, and Album messages.
     let card_text = strip_recall_prefix(trimmed_text);
-    if let Some(loc) = msg.resolved_location() {
+    if let Some(loc) = msg
+        .resolved_location()
+        .filter(|_| extract_oa_card_view(msg).is_none())
+    {
         let display_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
             stripped
         } else {
