@@ -47,6 +47,15 @@ pub const FRIEND_BOARD: &str = "https://friendboard-wpa.chat.zalo.me";
 /// Legacy board host (`apiBoardDomain`); kept as a fallback for `/api/board/pin`.
 pub const BOARD: &str = "https://board-wpa.chat.zalo.me";
 
+/// Base URL for OpenStreetMap raster Slippy Map tiles (`/{z}/{x}/{y}.png`).
+pub const OSM_TILE_BASE: &str = "https://tile.openstreetmap.org";
+
+/// Base URL for OpenStreetMap web viewer links.
+pub const OSM_VIEW_BASE: &str = "https://www.openstreetmap.org";
+
+/// Base URL for Google Maps web viewer links.
+pub const GOOGLE_MAPS_BASE: &str = "https://www.google.com/maps";
+
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {
     SERVICE_MAP_V3
