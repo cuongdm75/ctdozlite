@@ -7281,6 +7281,7 @@ impl ZaloGuiApp {
                                                 || self.forward_msg.is_some()
                                                 || self.mention_profile_sheet.is_some()
                                                 || self.image_viewer.is_some()
+                                                || self.map_viewer.is_some()
                                                 || self.video_player.is_some()
                                                 || self.doc_viewer.is_some()
                                                 || self.edit_history_open.is_some();

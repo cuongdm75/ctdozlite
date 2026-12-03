@@ -9357,6 +9357,7 @@ impl ZaloGuiApp {
                 let _ = crate::account_manager::save_current_account_snapshot(&self.user_uin);
             }
             self.is_logged_in = false;
+            self.clear_map_cache_and_viewer();
             self.user_name.clear();
             self.user_uin.clear();
             self.threads.clear();

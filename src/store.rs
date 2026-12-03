@@ -2286,6 +2286,7 @@ impl MessageStore {
                             existing.photo_original_url = None;
                             existing.link_src = None;
                             existing.oa_card = None;
+                            existing.location = None;
                             existing.media_group = None;
                             existing.media_size = None;
                             existing.sticker_id = None;

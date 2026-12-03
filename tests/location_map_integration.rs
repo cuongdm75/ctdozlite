@@ -825,7 +825,6 @@ mod location_unit_tests {
         assert!((multi_geo.lat - 21.112139).abs() < 1e-9);
         assert!((multi_geo.lon - 105.87002).abs() < 1e-9);
     }
-
 }
 
 #[test]
@@ -870,7 +869,11 @@ async fn partial_tile_failure_returns_error_so_preview_stays_retryable() {
                 let _ = stream.read(&mut buf).await;
                 let n = counter_bg.fetch_add(1, Ordering::SeqCst);
                 let (status, content_type, body) = if n == 0 {
-                    ("500 Internal Server Error", "text/plain", b"upstream error".to_vec())
+                    (
+                        "500 Internal Server Error",
+                        "text/plain",
+                        b"upstream error".to_vec(),
+                    )
                 } else {
                     ("200 OK", "image/png", png)
                 };
@@ -886,18 +889,97 @@ async fn partial_tile_failure_returns_error_so_preview_stays_retryable() {
 
     let base_url = format!("http://{addr}");
     let client = build_map_http_client().expect("build map client");
-    let err = fetch_and_stitch_map_preview(
-        &client,
-        &base_url,
-        21.112139,
-        105.87002,
-        15,
-        300,
-        170,
-        None,
-    )
-    .await
-    .expect_err("partial tile failure must return Err so GUI stays retryable");
+    let err =
+        fetch_and_stitch_map_preview(&client, &base_url, 21.112139, 105.87002, 15, 300, 170, None)
+            .await
+            .expect_err("partial tile failure must return Err so GUI stays retryable");
     assert!(matches!(err, MediaError::Http(500)));
     handle.abort();
+}
+
+#[test]
+fn tui_location_body_preserves_surrounding_text_and_label_mismatch() {
+    let prose_msg = ChatMessage {
+        text: "Hẹn lúc 18h tại https://www.google.com/maps?q=10.776900,106.700900".to_string(),
+        ..Default::default()
+    };
+    let rendered = zalo_rust::tui::format_tui_message_body(&prose_msg);
+    assert!(
+        rendered.contains("Hẹn lúc 18h tại"),
+        "surrounding prose must stay visible: {rendered}"
+    );
+    assert!(
+        rendered.contains("[Vị trí] Tọa độ (10.776900, 106.700900) [o: Mở bản đồ]"),
+        "location badge must be appended: {rendered}"
+    );
+
+    let labeled_msg = ChatMessage {
+        text: "Tọa độ (10.776900, 106.700900)".to_string(),
+        location: Some(LocationData {
+            lat: 10.7769,
+            lon: 106.7009,
+            label: Some("Nhà hàng A".to_string()),
+            address: None,
+            thumb_url: None,
+            map_url: None,
+            is_live: false,
+        }),
+        ..Default::default()
+    };
+    let rendered_labeled = zalo_rust::tui::format_tui_message_body(&labeled_msg);
+    assert!(
+        rendered_labeled.contains("Tọa độ (10.776900, 106.700900)"),
+        "original text not present in labeled badge must remain visible: {rendered_labeled}"
+    );
+    assert!(
+        rendered_labeled.contains("[Vị trí] Nhà hàng A (10.776900, 106.700900) [o: Mở bản đồ]"),
+        "labeled badge must be included: {rendered_labeled}"
+    );
+
+    let placeholder_msg = ChatMessage {
+        text: "[Vị trí]".to_string(),
+        location: Some(LocationData {
+            lat: 10.7769,
+            lon: 106.7009,
+            label: Some("Nhà hàng A".to_string()),
+            address: None,
+            thumb_url: None,
+            map_url: None,
+            is_live: false,
+        }),
+        ..Default::default()
+    };
+    let rendered_placeholder = zalo_rust::tui::format_tui_message_body(&placeholder_msg);
+    assert_eq!(
+        rendered_placeholder,
+        "[Vị trí] Nhà hàng A (10.776900, 106.700900) [o: Mở bản đồ]"
+    );
+}
+
+#[test]
+fn resolved_location_ignores_vanished_and_deleted_placeholders() {
+    let loc = Some(LocationData {
+        lat: 21.112139,
+        lon: 105.87002,
+        label: Some("Văn phòng".to_string()),
+        address: None,
+        thumb_url: None,
+        map_url: None,
+        is_live: false,
+    });
+    for placeholder in [
+        "[Tin nhắn đã thu hồi]",
+        "[Tin nhắn đã bị xóa]",
+        "[Tin nhắn đã tự xóa]",
+    ] {
+        let msg = ChatMessage {
+            text: placeholder.to_string(),
+            location: loc.clone(),
+            ..Default::default()
+        };
+        assert!(
+            msg.resolved_location().is_none(),
+            "placeholder {placeholder} must not resolve to a location"
+        );
+    }
 }

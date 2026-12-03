@@ -3197,6 +3197,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         th.unread.last_seen_id.hash(&mut h);
                                                         th.unread.unread_ids.len().hash(&mut h);
                                                         th.unread.marked_unread.hash(&mut h);
+                                                        for m in &th.messages {
+                                                            if let Some(ref loc) = m.location {
+                                                                m.id.hash(&mut h);
+                                                                loc.lat.to_bits().hash(&mut h);
+                                                                loc.lon.to_bits().hash(&mut h);
+                                                                loc.label.hash(&mut h);
+                                                                loc.address.hash(&mut h);
+                                                                loc.map_url.hash(&mut h);
+                                                                loc.is_live.hash(&mut h);
+                                                            }
+                                                        }
                                                     }
                                                     h.finish()
                                                 };

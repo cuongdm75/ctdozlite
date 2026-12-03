@@ -226,7 +226,10 @@ impl ChatMessage {
     ///
     /// Recalled messages (`[Tin nhắn đã thu hồi]`) always return `None`.
     pub fn resolved_location(&self) -> Option<crate::location::LocationData> {
-        if self.text.trim() == "[Tin nhắn đã thu hồi]" {
+        if matches!(
+            self.text.trim(),
+            "[Tin nhắn đã thu hồi]" | "[Tin nhắn đã bị xóa]" | "[Tin nhắn đã tự xóa]"
+        ) {
             return None;
         }
         if let Some(ref loc) = self.location {

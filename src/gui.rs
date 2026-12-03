@@ -3826,13 +3826,18 @@ impl ZaloGuiApp {
         )
     }
 
-    /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
-    fn reset_session_ui_after_logout(&mut self) {
-        self.is_logged_in = false;
+    /// Clear the open map viewer modal and all cached map preview textures/states.
+    pub(super) fn clear_map_cache_and_viewer(&mut self) {
         self.map_viewer = None;
         self.map_textures.clear();
         self.loading_maps.clear();
         self.failed_maps.clear();
+    }
+
+    /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
+    fn reset_session_ui_after_logout(&mut self) {
+        self.is_logged_in = false;
+        self.clear_map_cache_and_viewer();
         self.user_name.clear();
         self.user_uin.clear();
         self.user_avatar = None;
@@ -4545,6 +4550,7 @@ impl ZaloGuiApp {
                 GuiEvent::SessionExpired(reason) => {
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
+                    self.map_viewer = None;
                     if was_logged_in || self.qr_texture.is_none() {
                         self.qr_texture = None;
                         self.qr_status = format!(
@@ -4559,6 +4565,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
+                    self.clear_map_cache_and_viewer();
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -7891,6 +7898,7 @@ impl ZaloGuiApp {
             self.pending_add_account_uin = Some(self.user_uin.clone());
         }
         self.is_logged_in = false;
+        self.clear_map_cache_and_viewer();
         self.user_name.clear();
         self.user_uin.clear();
         crate::account_manager::set_active_uin("");

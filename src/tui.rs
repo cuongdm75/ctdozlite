@@ -762,7 +762,8 @@ impl<'a> TuiApp<'a> {
         }
         if let Some(t) = self.threads.get(self.selected_thread) {
             for (i, m) in t.messages.iter().enumerate() {
-                let hay = format!("{} {}", m.sender, m.text).to_lowercase();
+                let rendered = format_tui_message_body(m);
+                let hay = format!("{} {}", m.sender, rendered).to_lowercase();
                 if hay.contains(&q) {
                     self.find_hits.push(i);
                 }
@@ -4025,6 +4026,54 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     v
 }
 
+/// Format the visible TUI body for a chat message, shared by `build_chat_lines`
+/// and `recompute_find_hits` so in-chat find only matches rendered text.
+pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
+    let mut body = if m.sticker_id.unwrap_or(0) > 0 {
+        format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
+    } else if let Some(loc) = m.resolved_location() {
+        let coords = crate::location::format_coords(loc.lat, loc.lon);
+        let badge = match loc
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(label) => {
+                let safe_label = tui_safe_text(label);
+                format!("[Vị trí] {safe_label} ({coords}) [o: Mở bản đồ]")
+            }
+            None => format!("[Vị trí] Tọa độ ({coords}) [o: Mở bản đồ]"),
+        };
+        let orig = tui_safe_text(m.text.trim());
+        // Only suppress the original text when it is already shown verbatim inside `badge`.
+        if !orig.is_empty() && !badge.contains(&orig) {
+            format!("{orig} {badge}")
+        } else {
+            badge
+        }
+    } else {
+        tui_safe_text(&m.text)
+    };
+    if let Some(url) = &m.link_url {
+        if !url.is_empty() && !body.contains(url.as_str()) {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(url);
+        }
+    }
+    if !m.reactions.is_empty() {
+        let icons: Vec<&str> = m.reactions.iter().map(|r| chat::icon_to_emoji(r)).collect();
+        body.push_str("  ");
+        body.push_str(&icons.join(" "));
+    }
+    if body.trim().is_empty() {
+        body = "(không có nội dung)".to_string();
+    }
+    body
+}
+
 fn build_chat_lines(
     thread: &Thread,
     width: usize,
@@ -4127,52 +4176,7 @@ fn build_chat_lines(
             }
         }
 
-        let mut body = if m.sticker_id.unwrap_or(0) > 0 {
-            format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
-        } else if let Some(loc) = m.resolved_location() {
-            let coords = crate::location::format_coords(loc.lat, loc.lon);
-            let badge = match loc
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(label) => {
-                    let safe_label = tui_safe_text(label);
-                    format!("[Vị trí] {safe_label} ({coords}) [o: Mở bản đồ]")
-                }
-                None => format!("[Vị trí] Tọa độ ({coords}) [o: Mở bản đồ]"),
-            };
-            let orig = tui_safe_text(m.text.trim());
-            let summary = loc.summary_text();
-            if !orig.is_empty()
-                && orig != "[Vị trí]"
-                && orig != summary
-                && orig != format!("Tọa độ ({coords})")
-            {
-                format!("{orig} {badge}")
-            } else {
-                badge
-            }
-        } else {
-            tui_safe_text(&m.text)
-        };
-        if let Some(url) = &m.link_url {
-            if !url.is_empty() && !body.contains(url.as_str()) {
-                if !body.is_empty() {
-                    body.push(' ');
-                }
-                body.push_str(url);
-            }
-        }
-        if !m.reactions.is_empty() {
-            let icons: Vec<&str> = m.reactions.iter().map(|r| chat::icon_to_emoji(r)).collect();
-            body.push_str("  ");
-            body.push_str(&icons.join(" "));
-        }
-        if body.trim().is_empty() {
-            body = "(không có nội dung)".to_string();
-        }
+        let body = format_tui_message_body(m);
 
         let avail = width.saturating_sub(prefix_len).max(10);
         let is_hit = find_hl.contains(&idx);
