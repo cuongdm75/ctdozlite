@@ -509,3 +509,393 @@ fn merge_message_metadata_enriches_existing_location_fields() {
     );
     assert!(loc.is_live);
 }
+
+mod location_unit_tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use image::{Rgba, RgbaImage};
+    use serde_json::json;
+    use zalo_rust::location::*;
+
+    #[test]
+    fn parse_standard_vietnamese_coordinate_text() {
+        let loc = extract_location_from_text("Tọa độ (21.112139, 105.87002)")
+            .expect("should parse standard Vietnamese coordinate text");
+        assert!((loc.lat - 21.112139).abs() < 1e-9);
+        assert!((loc.lon - 105.87002).abs() < 1e-9);
+        assert_eq!(loc.label, None);
+    }
+
+    #[test]
+    fn parse_diacritic_case_whitespace_and_signed_variants() {
+        let a = extract_location_from_text("tọa độ( 21.112139 ,  105.87002 ).")
+            .expect("lowercase with extra spaces");
+        assert!((a.lat - 21.112139).abs() < 1e-9);
+        assert!((a.lon - 105.87002).abs() < 1e-9);
+
+        let b = extract_location_from_text("Toa do (-33.8688, +151.2093)")
+            .expect("ASCII unaccented signed coords");
+        assert!((b.lat - (-33.8688)).abs() < 1e-9);
+        assert!((b.lon - 151.2093).abs() < 1e-9);
+
+        let c = extract_location_from_text("TOẠ ĐỘ: (0.0, 0.0)").expect("uppercase with colon");
+        assert_eq!(c.lat, 0.0);
+        assert_eq!(c.lon, 0.0);
+    }
+
+    #[test]
+    fn parse_labeled_location_preserves_place_name() {
+        let multiline = extract_location_from_text("Hồ Hoàn Kiếm\nTọa độ (21.028511, 105.854165)")
+            .expect("multiline labeled location");
+        assert_eq!(multiline.label.as_deref(), Some("Hồ Hoàn Kiếm"));
+        assert!((multiline.lat - 21.028511).abs() < 1e-9);
+        assert!((multiline.lon - 105.854165).abs() < 1e-9);
+
+        let inline = extract_location_from_text("Nhà riêng - Tọa độ (21.11, 105.87)")
+            .expect("inline labeled location");
+        assert_eq!(inline.label.as_deref(), Some("Nhà riêng"));
+    }
+
+    #[test]
+    fn parse_geo_uri_and_map_urls() {
+        let geo = extract_location_from_text("geo:21.028511,105.854165?z=16").expect("geo URI");
+        assert!((geo.lat - 21.028511).abs() < 1e-9);
+        assert!((geo.lon - 105.854165).abs() < 1e-9);
+
+        let gmaps_q =
+            extract_location_from_text("https://www.google.com/maps?q=21.112139,105.87002")
+                .expect("google maps ?q=");
+        assert!((gmaps_q.lat - 21.112139).abs() < 1e-9);
+        assert!((gmaps_q.lon - 105.87002).abs() < 1e-9);
+
+        let gmaps_at =
+            extract_location_from_text("Xem tại https://www.google.com/maps/@21.0285,105.8542,16z")
+                .expect("google maps /@");
+        assert!((gmaps_at.lat - 21.0285).abs() < 1e-9);
+        assert!((gmaps_at.lon - 105.8542).abs() < 1e-9);
+
+        let osm = extract_location_from_text(
+            "https://www.openstreetmap.org/?mlat=21.112139&mlon=105.87002#map=16/21.112139/105.87002",
+        )
+        .expect("osm url");
+        assert!((osm.lat - 21.112139).abs() < 1e-9);
+        assert!((osm.lon - 105.87002).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reject_non_location_text_and_invalid_coords() {
+        assert!(extract_location_from_text("Tổng tiền (100, 200)").is_none());
+        assert!(extract_location_from_text("Tọa độ (abc, def)").is_none());
+        assert!(extract_location_from_text("Tọa độ (21.1)").is_none());
+        assert!(extract_location_from_text("Tọa độ (91.0, 105.0)").is_none());
+        assert!(extract_location_from_text("Tọa độ (21.0, 181.0)").is_none());
+        assert!(extract_location_from_text("[Tin nhắn đã thu hồi]").is_none());
+        assert!(!is_valid_coords(f64::NAN, 105.0));
+        assert!(!is_valid_coords(21.0, f64::INFINITY));
+        assert!(!is_valid_coords(-90.1, 0.0));
+        assert!(!is_valid_coords(0.0, 180.1));
+        assert!(is_valid_coords(-90.0, 180.0));
+    }
+
+    #[test]
+    fn extract_location_from_wire_handles_nested_params_and_aliases() {
+        let raw_content = json!({
+            "title": "Hồ Gươm",
+            "description": "Hoàn Kiếm, Hà Nội",
+            "params": "{\"latitude\":\"21.028511\",\"longitude\":\"105.854165\",\"isLiveLocation\":true}"
+        });
+        let raw_msg = json!({"msgType": "chat.location.new"});
+        let loc = extract_location_from_wire(Some(&raw_content), &raw_msg, "chat.location.new")
+            .expect("should parse nested stringified params");
+        assert!((loc.lat - 21.028511).abs() < 1e-9);
+        assert!((loc.lon - 105.854165).abs() < 1e-9);
+        assert_eq!(loc.label.as_deref(), Some("Hồ Gươm"));
+        assert_eq!(loc.address.as_deref(), Some("Hoàn Kiếm, Hà Nội"));
+        assert!(loc.is_live);
+    }
+
+    #[test]
+    fn web_mercator_known_answer_vectors_and_boundary_clamping() {
+        // Hanoi (21.112139, 105.87002) at zoom 15:
+        // x = floor((105.87002 + 180) / 360 * 32768) = floor(26020.52) = 26020
+        // y = floor((1 - ln(tan(lat) + sec(lat)) / pi) / 2 * 32768) = floor(14417.27) = 14417
+        let hanoi = lat_lon_to_tile(21.112139, 105.87002, 15);
+        assert_eq!(hanoi.z, 15);
+        assert_eq!(hanoi.x, 26020);
+        assert_eq!(hanoi.y, 14417);
+        assert!((0.0..256.0).contains(&hanoi.pixel_x));
+        assert!((0.0..256.0).contains(&hanoi.pixel_y));
+
+        // Equator / Prime Meridian (0, 0) at zoom 1 -> tile (1, 1), pixel (0, 0)
+        let eq = lat_lon_to_tile(0.0, 0.0, 1);
+        assert_eq!((eq.x, eq.y), (1, 1));
+        assert!(eq.pixel_x.abs() < 1e-3);
+        assert!(eq.pixel_y.abs() < 1e-3);
+
+        // Poles must clamp safely without NaN/Inf
+        let north = lat_lon_to_tile(89.99, 0.0, 10);
+        assert!(north.pixel_y.is_finite());
+        assert_eq!(north.y, 0);
+        let south = lat_lon_to_tile(-89.99, 0.0, 10);
+        assert!(south.pixel_y.is_finite());
+        assert_eq!(south.y, (1u32 << 10) - 1);
+
+        // Antimeridian ±180° must wrap into [0, 2^z)
+        let east = lat_lon_to_tile(0.0, 180.0, 5);
+        assert!(east.x < (1u32 << 5));
+        let west = lat_lon_to_tile(0.0, -180.0, 5);
+        assert_eq!(west.x, 0);
+
+        // Round-trip world_px <-> lat_lon
+        let (wx, wy) = lat_lon_to_world_px(21.112139, 105.87002, 15);
+        let (rt_lat, rt_lon) = world_px_to_lat_lon(wx, wy, 15);
+        assert!((rt_lat - 21.112139).abs() < 1e-5);
+        assert!((rt_lon - 105.87002).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stitch_tiles_centered_places_target_coordinate_at_canvas_center() {
+        let lat = 21.112139;
+        let lon = 105.87002;
+        let zoom = 15;
+        let grid = tile_grid_for_viewport(lat, lon, zoom, 300, 170);
+        assert!(!grid.placements.is_empty());
+
+        let target = lat_lon_to_tile(lat, lon, zoom);
+        let marker_rgba = Rgba([220, 38, 38, 255]);
+        let mut tiles = HashMap::new();
+        for p in &grid.placements {
+            let mut img = RgbaImage::from_pixel(TILE_SIZE, TILE_SIZE, Rgba([20, 120, 200, 255]));
+            if p.x == target.x && p.y == target.y {
+                // Paint a 3x3 block at the exact sub-tile pixel offset of (lat, lon).
+                let px = (target.pixel_x.round() as u32).min(TILE_SIZE - 1);
+                let py = (target.pixel_y.round() as u32).min(TILE_SIZE - 1);
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = (px as i32 + dx).clamp(0, TILE_SIZE as i32 - 1) as u32;
+                        let ny = (py as i32 + dy).clamp(0, TILE_SIZE as i32 - 1) as u32;
+                        img.put_pixel(nx, ny, marker_rgba);
+                    }
+                }
+            }
+            tiles.insert((p.x, p.y), img);
+        }
+
+        let stitched = stitch_tiles_centered(&grid, &tiles);
+        assert_eq!(stitched.dimensions(), (300, 170));
+        assert_eq!(*stitched.get_pixel(150, 85), marker_rgba);
+    }
+
+    #[test]
+    fn url_builders_and_cache_paths_are_safe_and_canonical() {
+        assert_eq!(
+            google_maps_url(21.112139, 105.87002),
+            "https://www.google.com/maps?q=21.112139,105.870020"
+        );
+        assert_eq!(
+            osm_web_url(21.112139, 105.87002, 16),
+            "https://www.openstreetmap.org/?mlat=21.112139&mlon=105.870020#map=16/21.112139/105.870020"
+        );
+        assert_eq!(
+            osm_tile_url("https://tile.openstreetmap.org/", 15, 26019, 14415),
+            "https://tile.openstreetmap.org/15/26019/14415.png"
+        );
+        let p = tile_cache_path(Path::new("stickers_cache/map_tiles"), 15, 26019, 14415);
+        assert_eq!(
+            p,
+            PathBuf::from("stickers_cache/map_tiles/map_z15_x26019_y14415.png")
+        );
+    }
+
+    #[test]
+    fn extract_location_from_wire_rejects_generic_xy_on_non_location_types() {
+        for msg_type in [
+            "chat.photo",
+            "chat.sticker",
+            "chat.recommended",
+            "chat.text",
+        ] {
+            let content_xy = json!({"x": 10, "y": 20});
+            let params_xy = json!({"params": "{\"x\": 10, \"y\": 20}"});
+            let raw_msg = json!({"msgType": msg_type});
+            assert!(
+                extract_location_from_wire(Some(&content_xy), &raw_msg, msg_type).is_none(),
+                "{msg_type} with content {{x, y}} must not be misclassified as location"
+            );
+            assert!(
+                extract_location_from_wire(Some(&params_xy), &raw_msg, msg_type).is_none(),
+                "{msg_type} with params {{x, y}} must not be misclassified as location"
+            );
+        }
+
+        // Cross-object split (lat in params, lon in content) must not be mixed.
+        let split_content = json!({
+            "lon": 105.87002,
+            "params": {"lat": 21.112139}
+        });
+        let raw_msg = json!({"msgType": "chat.location"});
+        assert!(
+            extract_location_from_wire(Some(&split_content), &raw_msg, "chat.location").is_none()
+        );
+
+        // Explicit chat.location with x/y in the same object is still accepted.
+        let loc_xy = json!({"x": 105.87002, "y": 21.112139});
+        let parsed = extract_location_from_wire(Some(&loc_xy), &raw_msg, "chat.location")
+            .expect("chat.location with x/y should parse");
+        assert!((parsed.lat - 21.112139).abs() < 1e-9);
+        assert!((parsed.lon - 105.87002).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_vietnamese_coord_clause_is_linear_on_unclosed_parens() {
+        let hostile = "tọa độ (".repeat(100_000);
+        let started = std::time::Instant::now();
+        let res = extract_location_from_text(&hostile);
+        let elapsed = started.elapsed();
+        assert!(res.is_none());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected linear-time scan (<500ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn parse_geo_uri_is_linear_on_repeated_prefixes() {
+        let hostile = "(geo:".repeat(50_000);
+        let started = std::time::Instant::now();
+        let res = extract_location_from_text(&hostile);
+        let elapsed = started.elapsed();
+        assert!(res.is_none());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected linear-time geo: scan (<500ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn parse_map_url_rejects_spoofed_hosts() {
+        assert!(
+            extract_location_from_text("https://evil.example/google.com/maps?q=21.11,105.87")
+                .is_none()
+        );
+        assert!(
+            extract_location_from_text("https://maps.google.evil.com/?q=21.11,105.87").is_none()
+        );
+        assert!(extract_location_from_text(
+            "https://evil.example/?redirect=https://openstreetmap.org/#map=16/21.11/105.87"
+        )
+        .is_none());
+        assert!(
+            extract_location_from_text("https://google.com@evil.example/maps?q=21.11,105.87")
+                .is_none()
+        );
+        assert!(extract_location_from_text(
+            "https://www.google.com:evil.example/maps?q=21.11,105.87"
+        )
+        .is_none());
+        assert!(
+            extract_location_from_text("https://www.google.com:99999/maps?q=21.11,105.87")
+                .is_none()
+        );
+        // Legitimate maps.google.com and valid numeric port still parse.
+        let ok = extract_location_from_text("https://maps.google.com/?q=21.11,105.87")
+            .expect("maps.google.com should parse");
+        assert!((ok.lat - 21.11).abs() < 1e-9);
+        assert!((ok.lon - 105.87).abs() < 1e-9);
+
+        let ok_port = extract_location_from_text("https://www.google.com:443/maps?q=21.11,105.87")
+            .expect("www.google.com:443 should parse");
+        assert!((ok_port.lat - 21.11).abs() < 1e-9);
+        assert!((ok_port.lon - 105.87).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_nfd_vietnamese_and_multi_geo_uri() {
+        let nfd = extract_location_from_text(
+            "To\u{0323}a \u{0111}o\u{0302}\u{0323} (21.112139, 105.87002)",
+        )
+        .expect("NFD-decomposed Vietnamese coordinate text should parse");
+        assert!((nfd.lat - 21.112139).abs() < 1e-9);
+        assert!((nfd.lon - 105.87002).abs() < 1e-9);
+
+        let multi_geo = extract_location_from_text("mygeo:foo geo:21.112139,105.87002")
+            .expect("second valid geo: URI should parse");
+        assert!((multi_geo.lat - 21.112139).abs() < 1e-9);
+        assert!((multi_geo.lon - 105.87002).abs() < 1e-9);
+    }
+
+}
+
+#[test]
+fn wire_location_skips_invalid_href_and_uses_map_url_alias() {
+    let raw_content = serde_json::json!({
+        "href": "not a URL",
+        "mapUrl": "https://www.google.com/maps?q=21.028511,105.854165",
+        "title": "Hồ Gươm"
+    });
+    let raw_msg = serde_json::json!({ "msgType": "chat.location" });
+    let loc = zalo_rust::location::extract_location_from_wire(
+        Some(&raw_content),
+        &raw_msg,
+        "chat.location",
+    )
+    .expect("should recover coordinates from mapUrl when href is invalid");
+    assert!((loc.lat - 21.028511).abs() < 1e-6);
+    assert!((loc.lon - 105.854165).abs() < 1e-6);
+    assert_eq!(loc.label.as_deref(), Some("Hồ Gươm"));
+}
+
+#[tokio::test]
+async fn partial_tile_failure_returns_error_so_preview_stays_retryable() {
+    let png = make_synthetic_png([100, 180, 220, 255]);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local fixture server");
+    let addr = listener.local_addr().expect("local addr");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_bg = counter.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let png = png.clone();
+            let counter_bg = counter_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let n = counter_bg.fetch_add(1, Ordering::SeqCst);
+                let (status, content_type, body) = if n == 0 {
+                    ("500 Internal Server Error", "text/plain", b"upstream error".to_vec())
+                } else {
+                    ("200 OK", "image/png", png)
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = build_map_http_client().expect("build map client");
+    let err = fetch_and_stitch_map_preview(
+        &client,
+        &base_url,
+        21.112139,
+        105.87002,
+        15,
+        300,
+        170,
+        None,
+    )
+    .await
+    .expect_err("partial tile failure must return Err so GUI stays retryable");
+    assert!(matches!(err, MediaError::Http(500)));
+    handle.abort();
+}

@@ -4131,7 +4131,7 @@ fn build_chat_lines(
             format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
         } else if let Some(loc) = m.resolved_location() {
             let coords = crate::location::format_coords(loc.lat, loc.lon);
-            match loc
+            let badge = match loc
                 .label
                 .as_deref()
                 .map(str::trim)
@@ -4142,6 +4142,17 @@ fn build_chat_lines(
                     format!("[Vị trí] {safe_label} ({coords}) [o: Mở bản đồ]")
                 }
                 None => format!("[Vị trí] Tọa độ ({coords}) [o: Mở bản đồ]"),
+            };
+            let orig = tui_safe_text(m.text.trim());
+            let summary = loc.summary_text();
+            if !orig.is_empty()
+                && orig != "[Vị trí]"
+                && orig != summary
+                && orig != format!("Tọa độ ({coords})")
+            {
+                format!("{orig} {badge}")
+            } else {
+                badge
             }
         } else {
             tui_safe_text(&m.text)

@@ -2829,6 +2829,47 @@ pub(super) fn render_message_body(
 
     // Compact structured cards for Location, Contact, Poll/Vote, and Album messages.
     let card_text = strip_recall_prefix(trimmed_text);
+    if let Some(loc) = msg.resolved_location() {
+        let display_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
+            stripped
+        } else {
+            &msg.text
+        };
+        let trimmed_display = display_text.trim();
+        let coords = crate::location::format_coords(loc.lat, loc.lon);
+        let has_extra_text = !trimmed_display.is_empty()
+            && trimmed_display != "[Vị trí]"
+            && trimmed_display != loc.summary_text()
+            && trimmed_display != format!("Tọa độ ({coords})");
+        let mut mention_action = None;
+        if has_extra_text {
+            let shown = crate::chat::text_emoticons_to_emoji(display_text);
+            let clicked = with_mention_names(msg, display_text, || {
+                render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
+            });
+            mention_action = clicked.map(|name| BubbleAction::OpenMentionProfile { name });
+            ui.add_space(6.0);
+        }
+        let sender_label = if outgoing {
+            "Tôi"
+        } else if !msg.sender.trim().is_empty() {
+            msg.sender.as_str()
+        } else {
+            thread_name
+        };
+        let map_action = render_location_card(
+            ui,
+            &loc,
+            sender_label,
+            &msg.time,
+            pal,
+            text_col,
+            meta_col,
+            max_text_width,
+            map_cache,
+        );
+        return map_action.or(mention_action);
+    }
     if msg.kind == crate::message_model::MessageKind::Location || card_text.starts_with("[Vị trí]")
     {
         egui::Frame::none()
@@ -2926,27 +2967,6 @@ pub(super) fn render_message_body(
             failed_stickers,
         );
         return None;
-    }
-
-    if let Some(loc) = msg.resolved_location() {
-        let sender_label = if outgoing {
-            "Tôi"
-        } else if !msg.sender.trim().is_empty() {
-            msg.sender.as_str()
-        } else {
-            thread_name
-        };
-        return render_location_card(
-            ui,
-            &loc,
-            sender_label,
-            &msg.time,
-            pal,
-            text_col,
-            meta_col,
-            max_text_width,
-            map_cache,
-        );
     }
 
     let Some((caption, url, domain)) = extract_message_link_view(msg) else {

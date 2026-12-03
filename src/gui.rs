@@ -3670,6 +3670,7 @@ impl ZaloGuiApp {
         self.update_modal_open = false;
         self.dev_panel_open = false;
         self.image_viewer = None;
+        self.map_viewer = None;
         self.video_player = None;
         self.doc_viewer = None;
         self.forward_msg = None;
@@ -3828,6 +3829,10 @@ impl ZaloGuiApp {
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
         self.is_logged_in = false;
+        self.map_viewer = None;
+        self.map_textures.clear();
+        self.loading_maps.clear();
+        self.failed_maps.clear();
         self.user_name.clear();
         self.user_uin.clear();
         self.user_avatar = None;
@@ -4028,6 +4033,10 @@ impl ZaloGuiApp {
                         self.group_stats_loading.clear();
                         self.group_summary_pending = None;
                         self.group_jump_pending = None;
+                        self.map_viewer = None;
+                        self.map_textures.clear();
+                        self.loading_maps.clear();
+                        self.failed_maps.clear();
                         self.clear_pending_texture_uploads();
                     }
                     // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
