@@ -478,17 +478,24 @@ fn main() -> Result<()> {
 
     run_async(async move {
     if let Some(port) = api_port {
-        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s.clone()));
         let args_vec: Vec<String> = std::env::args().collect();
-        let mut cfg = api_mcp::McpConfig::from_cli_and_env(&args_vec)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        cfg.allow_empty_account_db_fallback = offline_mode && cli_uin.is_empty();
-        println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
-        tokio::spawn(async move {
-            let runtime = api_mcp::McpRuntime::new(shared, String::new(), cfg);
-            let _guard = api_mcp::RuntimeShutdownGuard::new(std::sync::Arc::clone(&runtime));
-            let _ = api_mcp::run_local_http_server_with_runtime(runtime, port).await;
-        });
+        match api_mcp::McpConfig::from_cli_and_env(&args_vec) {
+            Ok(mut cfg) => {
+                let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s.clone()));
+                cfg.allow_empty_account_db_fallback = offline_mode && cli_uin.is_empty();
+                println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
+                tokio::spawn(async move {
+                    let runtime = api_mcp::McpRuntime::new(shared, String::new(), cfg);
+                    let _guard = api_mcp::RuntimeShutdownGuard::new(std::sync::Arc::clone(&runtime));
+                    let _ = api_mcp::run_local_http_server_with_runtime(runtime, port).await;
+                });
+            }
+            Err(e) => {
+                eprintln!(
+                    "⚠️ Cấu hình HTTP (--api-port {port}) không hợp lệ, bỏ qua máy chủ HTTP và tiếp tục mở TUI: {e}"
+                );
+            }
+        }
     }
     // 1. Initial server info check for TUI mode (skipped offline).
     if !offline_mode {

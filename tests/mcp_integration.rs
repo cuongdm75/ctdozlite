@@ -13,7 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
-use zalo_rust::api_mcp::{handle_mcp_request_bound, serve_http_on_listener, McpConfig, McpRuntime};
+use zalo_rust::api_mcp::{
+    handle_http_stream, handle_mcp_request_bound, serve_http_on_listener, McpConfig, McpRuntime,
+};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
 use zalo_rust::thread_script;
@@ -1096,7 +1098,19 @@ async fn autoreply_rest_replace_recovers_corrupt_file() {
     let _cwd_guard = CwdRestore { orig };
     std::env::set_current_dir(&fixture.0).unwrap();
 
-    let h = LoopbackHttpHarness::start("http-autoreply-recover", false).await;
+    let db_path = fixture.0.join("e2e.db").display().to_string();
+    seed_http_fixture_db(&db_path);
+    let mut allowed = HashSet::new();
+    allowed.insert("u_allow".into());
+    let cfg = McpConfig {
+        api_token: Some("tok-e2e".into()),
+        allowed_threads: Some(allowed),
+        download_dir: fixture.0.join("downloads"),
+        use_disk_thread_cache: false,
+        ..McpConfig::default()
+    };
+    let sess = Session::new(false, false, false).unwrap();
+    let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
     std::fs::write(zalo_rust::api_mcp::AUTOREPLY_FILE, "{corrupt-json").unwrap();
 
     let payload = json!({
@@ -1110,16 +1124,68 @@ async fn autoreply_rest_replace_recovers_corrupt_file() {
         }]
     })
     .to_string();
-    let (st_rep, _, body_rep) = send_http(
-        h.addr,
-        &format!(
-            "POST /api/v1/autoreply HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            h.addr.port(),
-            payload.len(),
-            payload
-        ),
-    )
-    .await;
+    let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let srv = tokio::spawn(handle_http_stream(
+        Arc::clone(&rt),
+        server_io,
+        "test-sid-autoreply-recover".into(),
+    ));
+    let req = format!(
+        "POST /api/v1/autoreply HTTP/1.1\r\nHost: 127.0.0.1:17890\r\nAuthorization: Bearer tok-e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    client_io.write_all(req.as_bytes()).await.unwrap();
+    client_io.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let io_timeout = Duration::from_secs(5);
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = tokio::time::timeout(io_timeout, client_io.read(&mut tmp))
+            .await
+            .expect("timed out waiting for HTTP headers")
+            .unwrap();
+        assert!(n > 0, "EOF before HTTP headers");
+        raw.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let st_rep: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cl: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len() < body_start + cl {
+        let n = tokio::time::timeout(io_timeout, client_io.read(&mut tmp))
+            .await
+            .expect("timed out reading HTTP body")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    }
+    let body_rep = String::from_utf8_lossy(&raw[body_start..body_start + cl]).to_string();
+
     assert_eq!(st_rep, 200, "body={body_rep}");
     let rep_json: Value = serde_json::from_str(&body_rep).unwrap();
     assert_eq!(rep_json["rules"].as_array().unwrap().len(), 1);
@@ -1128,7 +1194,9 @@ async fn autoreply_rest_replace_recovers_corrupt_file() {
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].id, "r_rec");
 
-    h.shutdown().await;
+    rt.shutdown();
+    drop(client_io);
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
 }
 
 #[tokio::test]
@@ -1148,10 +1216,18 @@ async fn http_autoreply_clear_recovers_corrupt_rules_file_when_called() {
     let _cwd_guard = CwdRestore { orig };
     std::env::set_current_dir(&fixture.0).unwrap();
 
-    let h = LoopbackHttpHarness::start("http-autoreply-clear", false).await;
+    let db_path = fixture.0.join("e2e.db").display().to_string();
+    let cfg = McpConfig {
+        read_only: false,
+        download_dir: fixture.0.join("downloads"),
+        use_disk_thread_cache: false,
+        ..McpConfig::default()
+    };
+    let sess = Session::new(false, false, false).unwrap();
+    let rt = McpRuntime::new(Arc::new(Mutex::new(sess)), db_path, cfg);
     std::fs::write(zalo_rust::api_mcp::AUTOREPLY_FILE, "{corrupt-again").unwrap();
     let clr = zalo_rust::api_mcp::execute_tool(
-        &h.rt,
+        &rt,
         "zalo_configure_autoreply",
         &json!({ "action": "clear" }),
     )
@@ -1162,7 +1238,7 @@ async fn http_autoreply_clear_recovers_corrupt_rules_file_when_called() {
         .unwrap()
         .is_empty());
 
-    h.shutdown().await;
+    rt.shutdown();
 }
 
 #[tokio::test]

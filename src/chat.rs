@@ -7732,9 +7732,45 @@ pub fn is_cloud_stop_retry(err: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
-enum PollingFetchOutcome {
+/// Outcome of a single `getChatFromPolling` HTTP attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PollingFetchOutcome {
+    /// Decrypted server payload returned by `getChatFromPolling`.
     Response(Value),
-    Timeout,
+    /// Local long-poll window expired cleanly without server failure.
+    IdleTimeout,
+}
+
+/// Validate a decrypted `getChatFromPolling` payload, returning it on `error_code == 0`
+/// or returning a typed [`crate::session::SessionError`] for nonzero error codes.
+///
+/// # Errors
+/// Returns a [`crate::session::SessionError`] when `error_code` is nonzero.
+pub fn classify_polling_response(dec: &Value) -> Result<Value> {
+    if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = dec
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(crate::session::SessionError::new(code, msg).into());
+        }
+    }
+    Ok(dec.clone())
+}
+
+/// Classify a `getChatFromPolling` timeout/result tuple into [`PollingFetchOutcome`].
+///
+/// # Errors
+/// Propagates any transport or session error returned before the timeout elapsed.
+pub fn classify_polling_fetch(
+    res: std::result::Result<Result<Value>, ()>,
+) -> Result<PollingFetchOutcome> {
+    match res {
+        Ok(Ok(dec)) => Ok(PollingFetchOutcome::Response(dec)),
+        Ok(Err(e)) => Err(e),
+        Err(()) => Ok(PollingFetchOutcome::IdleTimeout),
+    }
 }
 
 async fn get_chat_from_polling_outcome(
@@ -7757,24 +7793,19 @@ async fn get_chat_from_polling_outcome(
         state.encode_params()
     );
     let fut = s.get(&url);
-    match tokio::time::timeout(std::time::Duration::from_millis(12000), fut).await {
+    let timed = match tokio::time::timeout(std::time::Duration::from_millis(12000), fut).await {
         Ok(Ok(resp)) => {
             let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-            if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
-                if code != 0 {
-                    let msg = dec
-                        .get("error_message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    return Err(crate::session::SessionError::new(code, msg).into());
-                }
-            }
-            state.update_from_response(&dec);
-            Ok(PollingFetchOutcome::Response(dec))
+            Ok(classify_polling_response(&dec))
         }
-        Ok(Err(e)) => Err(e),
-        Err(_) => Ok(PollingFetchOutcome::Timeout),
+        Ok(Err(e)) => Ok(Err(e)),
+        Err(_) => Err(()),
+    };
+    let outcome = classify_polling_fetch(timed)?;
+    if let PollingFetchOutcome::Response(ref dec) = outcome {
+        state.update_from_response(dec);
     }
+    Ok(outcome)
 }
 
 /// Call Zalo's native HTTP long-polling message endpoint (`getChatFromPolling`, cmd `99100`).
@@ -7783,18 +7814,22 @@ async fn get_chat_from_polling_outcome(
 pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result<Value> {
     match get_chat_from_polling_outcome(s, state).await? {
         PollingFetchOutcome::Response(dec) => Ok(dec),
-        PollingFetchOutcome::Timeout => Ok(json!({"error_code": 0, "data": {}})),
+        PollingFetchOutcome::IdleTimeout => Ok(json!({"error_code": 0, "data": {}})),
     }
 }
 
 /// Poll both `getChatFromPolling` (`lp_chat`) and `get-last-msgs` (`convers_api`),
 /// merge all incoming/outgoing/group messages into `threads`, resolve unknown names,
-/// and persist to account SQLite and `threads_cache.json`.
-pub async fn poll_new_messages(
+/// and persist locally. Returns a non-fatal persistence warning if SQLite write failed
+/// so UI callers still apply fetched messages while alerting the user.
+///
+/// # Errors
+/// Returns an error if the session is unauthenticated or all remote polling endpoints fail.
+pub async fn poll_new_messages_with_warning(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let _ = poll_new_messages_fetch_remote(s, state, threads).await?;
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let acc_db = crate::store::db_path_for_account(&uin);
@@ -7810,8 +7845,19 @@ pub async fn poll_new_messages(
     })
     .await
     .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))?;
-    if let Some(err) = persist_err {
-        crate::logger::log_error("chat::poll_new_messages_sqlite", &err.to_string());
+    Ok(persist_err.map(|err| format!("Lỗi lưu lịch sử SQLite: {err}")))
+}
+
+/// Poll both `getChatFromPolling` (`lp_chat`) and `get-last-msgs` (`convers_api`),
+/// merge all incoming/outgoing/group messages into `threads`, resolve unknown names,
+/// and persist to account SQLite and `threads_cache.json`.
+pub async fn poll_new_messages(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<()> {
+    if let Some(warn) = poll_new_messages_with_warning(s, state, threads).await? {
+        crate::logger::log_error("chat::poll_new_messages_sqlite", &warn);
     }
     Ok(())
 }
@@ -7864,25 +7910,44 @@ pub async fn poll_new_messages_with_db_returning_new(
     Ok(inserted)
 }
 
+/// Outcome of a remote message polling pass across all message endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemotePollOutcome {
+    /// At least one remote endpoint succeeded during this poll pass.
+    Fetched,
+    /// No endpoint returned data because active long-polling timed out idle.
+    IdleTimeout,
+    /// Every remote endpoint attempted in this poll pass returned an error.
+    AllFailed(String),
+}
+
 /// Fetch new messages from `lp_chat`, conversation previews, Cloud, and group endpoints into `threads`.
-/// Returns `Ok(true)` only when at least one remote endpoint call succeeded.
+/// Distinguishes a valid fetch, an idle long-poll timeout, and a pass where every endpoint fails.
 ///
 /// # Errors
 /// Returns an error if the session is unauthenticated.
-pub async fn poll_new_messages_fetch_remote(
+pub async fn poll_new_messages_fetch_remote_outcome(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
-) -> Result<bool> {
+) -> Result<RemotePollOutcome> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
     let mut fetched_any_remote = false;
-    // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
+    let mut saw_idle_timeout = false;
+    let mut last_remote_err: Option<String> = None;
     for _ in 0..3 {
         let lp_resp = match get_chat_from_polling_outcome(s, state).await {
             Ok(PollingFetchOutcome::Response(resp)) => resp,
-            Ok(PollingFetchOutcome::Timeout) | Err(_) => break,
+            Ok(PollingFetchOutcome::IdleTimeout) => {
+                saw_idle_timeout = true;
+                break;
+            }
+            Err(e) => {
+                last_remote_err = Some(e.to_string());
+                break;
+            }
         };
         fetched_any_remote = true;
         merge_previews(threads, &lp_resp);
@@ -7895,10 +7960,12 @@ pub async fn poll_new_messages_fetch_remote(
             break;
         }
     }
-    // 2. Poll conversation previews via `get-last-msgs` (both empty map and populated known thread IDs)
-    if let Ok(preview_resp) = get_last_msgs(s, &[]).await {
-        fetched_any_remote = true;
-        merge_previews(threads, &preview_resp);
+    match get_last_msgs(s, &[]).await {
+        Ok(preview_resp) => {
+            fetched_any_remote = true;
+            merge_previews(threads, &preview_resp);
+        }
+        Err(e) => last_remote_err = Some(e.to_string()),
     }
     let known_ids: Vec<String> = threads
         .iter()
@@ -7912,25 +7979,30 @@ pub async fn poll_new_messages_fetch_remote(
         })
         .collect();
     for chunk in known_ids.chunks(25) {
-        if let Ok(preview_resp) = get_last_msgs(s, chunk).await {
-            fetched_any_remote = true;
-            merge_previews(threads, &preview_resp);
+        match get_last_msgs(s, chunk).await {
+            Ok(preview_resp) => {
+                fetched_any_remote = true;
+                merge_previews(threads, &preview_resp);
+            }
+            Err(e) => last_remote_err = Some(e.to_string()),
         }
     }
-    // 2b. Sync Cloud của tôi (`send2me_id`) and group conversations via `/api/cm/getrecentv2`
     let send2me_id = s
         .login
         .as_ref()
         .map(|l| l.send2me_id.clone())
         .unwrap_or_default();
     if !send2me_id.is_empty() {
-        if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
-            fetched_any_remote = true;
-            if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
-                merge_group_history(t, &cm_resp);
-            } else {
-                merge_previews(threads, &cm_resp);
+        match get_cloud_messages(s, &send2me_id, "0", false, 50).await {
+            Ok(cm_resp) => {
+                fetched_any_remote = true;
+                if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
+                    merge_group_history(t, &cm_resp);
+                } else {
+                    merge_previews(threads, &cm_resp);
+                }
             }
+            Err(e) => last_remote_err = Some(e.to_string()),
         }
     }
     let group_ids: Vec<String> = threads
@@ -7939,17 +8011,49 @@ pub async fn poll_new_messages_fetch_remote(
         .map(|t| t.id.clone())
         .collect();
     for gid in group_ids {
-        if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
-            fetched_any_remote = true;
-            if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
-                merge_group_history(t, &cm_resp);
+        match get_cloud_messages(s, &gid, "0", false, 50).await {
+            Ok(cm_resp) => {
+                fetched_any_remote = true;
+                if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
+                    merge_group_history(t, &cm_resp);
+                }
             }
+            Err(e) => last_remote_err = Some(e.to_string()),
         }
+    }
+    if !fetched_any_remote {
+        return Ok(if saw_idle_timeout {
+            RemotePollOutcome::IdleTimeout
+        } else if let Some(err) = last_remote_err {
+            RemotePollOutcome::AllFailed(err)
+        } else {
+            RemotePollOutcome::IdleTimeout
+        });
     }
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-    Ok(fetched_any_remote)
+    Ok(RemotePollOutcome::Fetched)
+}
+
+/// Fetch new messages from `lp_chat`, conversation previews, Cloud, and group endpoints into `threads`.
+/// Returns `Ok(true)` when at least one remote call succeeded, `Ok(false)` on idle timeout, or an error
+/// if every remote endpoint failed.
+///
+/// # Errors
+/// Returns an error if the session is unauthenticated or every remote endpoint fails.
+pub async fn poll_new_messages_fetch_remote(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<bool> {
+    match poll_new_messages_fetch_remote_outcome(s, state, threads).await? {
+        RemotePollOutcome::Fetched => Ok(true),
+        RemotePollOutcome::IdleTimeout => Ok(false),
+        RemotePollOutcome::AllFailed(err) => {
+            anyhow::bail!("Không thể đồng bộ tin nhắn từ máy chủ Zalo: {err}")
+        }
+    }
 }
 
 fn extract_content_text(v: &Value) -> Option<String> {

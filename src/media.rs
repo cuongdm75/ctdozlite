@@ -130,6 +130,8 @@ pub fn register_tx_inject_reader_for_gen(generation: u64) -> TxInjectReader {
 
 #[derive(Clone)]
 struct FailedRxExport {
+    segment_id: u64,
+    call_id: Option<i64>,
     samples: Vec<f32>,
     thread_id: Option<String>,
     is_group: bool,
@@ -139,6 +141,7 @@ struct FailedRxExport {
 /// Metadata describing a retained failed RX recording eligible for retry.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct RetainedFailedExportInfo {
+    pub segment_id: u64,
     pub call_id: Option<i64>,
     pub thread_id: Option<String>,
     pub is_group: bool,
@@ -178,7 +181,8 @@ struct RxAudioTap {
     thread_id: Option<String>,
     is_group: bool,
     samples: Vec<f32>,
-    failed_exports: HashMap<Option<i64>, FailedRxExport>,
+    failed_exports: Vec<FailedRxExport>,
+    next_segment_id: u64,
     next_failed_seq: u64,
     evicted_failed_exports: u64,
     evicted_history: VecDeque<EvictedFailedExportInfo>,
@@ -275,10 +279,16 @@ pub fn reset_call_audio_buffers() {
 pub fn clear_failed_rx_exports() {
     if let Ok(mut tap) = rx_audio_tap().lock() {
         tap.failed_exports.clear();
+        tap.next_segment_id = 0;
         tap.next_failed_seq = 0;
         tap.evicted_failed_exports = 0;
         tap.evicted_history.clear();
     }
+}
+
+fn next_segment_id(tap: &mut RxAudioTap) -> u64 {
+    tap.next_segment_id = tap.next_segment_id.saturating_add(1).max(1);
+    tap.next_segment_id
 }
 
 /// Reset live TX/RX audio buffers only when the locked owner still matches `(call_id, generation)`,
@@ -312,38 +322,44 @@ pub fn reset_call_audio_buffers_if_owner(call_id: i64, generation: u64) {
     }
 }
 
-fn enforce_failed_exports_budget(tap: &mut RxAudioTap, keep_key: Option<i64>) {
-    if let Some(entry) = tap.failed_exports.get_mut(&keep_key) {
-        if entry.samples.len() > MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
-            let drop_n = entry.samples.len() - MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES;
-            entry.samples.drain(..drop_n);
+fn enforce_failed_exports_budget(tap: &mut RxAudioTap, keep_segment_id: Option<u64>) {
+    if let Some(keep_id) = keep_segment_id {
+        if let Some(entry) = tap
+            .failed_exports
+            .iter_mut()
+            .find(|e| e.segment_id == keep_id)
+        {
+            if entry.samples.len() > MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
+                let drop_n = entry.samples.len() - MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES;
+                entry.samples.drain(..drop_n);
+            }
         }
     }
     loop {
-        let total: usize = tap.failed_exports.values().map(|e| e.samples.len()).sum();
+        let total: usize = tap.failed_exports.iter().map(|e| e.samples.len()).sum();
         if total <= MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
             break;
         }
-        let victim_key = tap
+        let victim_idx = tap
             .failed_exports
             .iter()
-            .filter(|(k, _)| **k != keep_key)
-            .min_by_key(|(k, e)| (e.seq, k.unwrap_or(i64::MIN)))
-            .map(|(k, _)| *k);
-        let Some(k) = victim_key else {
+            .enumerate()
+            .filter(|(_, e)| Some(e.segment_id) != keep_segment_id)
+            .min_by_key(|(_, e)| (e.seq, e.segment_id))
+            .map(|(idx, _)| idx);
+        let Some(idx) = victim_idx else {
             break;
         };
-        if let Some(removed) = tap.failed_exports.remove(&k) {
-            tap.evicted_failed_exports = tap.evicted_failed_exports.saturating_add(1);
-            if tap.evicted_history.len() >= 64 {
-                tap.evicted_history.pop_front();
-            }
-            tap.evicted_history.push_back(EvictedFailedExportInfo {
-                call_id: k,
-                thread_id: removed.thread_id,
-                is_group: removed.is_group,
-            });
+        let removed = tap.failed_exports.remove(idx);
+        tap.evicted_failed_exports = tap.evicted_failed_exports.saturating_add(1);
+        if tap.evicted_history.len() >= 64 {
+            tap.evicted_history.pop_front();
         }
+        tap.evicted_history.push_back(EvictedFailedExportInfo {
+            call_id: removed.call_id,
+            thread_id: removed.thread_id,
+            is_group: removed.is_group,
+        });
     }
 }
 
@@ -415,7 +431,7 @@ pub fn set_active_media_call_id(call_id: Option<i64>) {
 }
 
 /// Rebind live TX/RX call audio ownership when a group extra leg is promoted to the primary leg,
-/// preserving live samples, recording tap metadata, and any retained failed export for the call.
+/// preserving live samples, recording tap metadata, and any retained failed export segments.
 pub fn rebind_active_media_call_id(old_call_id: i64, new_call_id: i64, generation: u64) {
     if old_call_id == new_call_id {
         return;
@@ -432,33 +448,12 @@ pub fn rebind_active_media_call_id(old_call_id: i64, new_call_id: i64, generatio
     }
     if tap.call_id == Some(old_call_id) && tap.generation == generation {
         tap.call_id = Some(new_call_id);
-        if let Some(old_failed) = tap.failed_exports.remove(&Some(old_call_id)) {
-            tap.next_failed_seq = tap.next_failed_seq.saturating_add(1).max(1);
-            let next_seq = tap.next_failed_seq;
-            match tap.failed_exports.get_mut(&Some(new_call_id)) {
-                Some(existing) => {
-                    let mut merged = old_failed.samples;
-                    merged.append(&mut existing.samples);
-                    existing.samples = merged;
-                    if existing.thread_id.is_none() {
-                        existing.thread_id = old_failed.thread_id;
-                        existing.is_group = old_failed.is_group;
-                    }
-                    existing.seq = next_seq;
-                }
-                None => {
-                    tap.failed_exports.insert(
-                        Some(new_call_id),
-                        FailedRxExport {
-                            samples: old_failed.samples,
-                            thread_id: old_failed.thread_id,
-                            is_group: old_failed.is_group,
-                            seq: next_seq,
-                        },
-                    );
-                }
-            }
-            enforce_failed_exports_budget(&mut tap, Some(new_call_id));
+        for entry in tap
+            .failed_exports
+            .iter_mut()
+            .filter(|e| e.call_id == Some(old_call_id))
+        {
+            entry.call_id = Some(new_call_id);
         }
     }
 }
@@ -576,10 +571,12 @@ fn push_rx_audio_tap_for_gen(expected_gen: Option<u64>, pcm: &[f32]) {
         return;
     }
     let cur_key = tap.call_id;
-    let failed_len = tap
+    let failed_len: usize = tap
         .failed_exports
-        .get(&cur_key)
-        .map_or(0, |e| e.samples.len());
+        .iter()
+        .filter(|e| e.call_id == cur_key)
+        .map(|e| e.samples.len())
+        .sum();
     let used = tap.samples.len().saturating_add(failed_len);
     let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(used);
     if avail == 0 {
@@ -605,7 +602,9 @@ pub fn start_call_audio_recording() {
         let cur_key = tap.call_id;
         tap.active = true;
         tap.samples.clear();
-        tap.failed_exports.remove(&cur_key);
+        if cur_key.is_some() {
+            tap.failed_exports.retain(|e| e.call_id != cur_key);
+        }
         tap.started_at = crate::login::unix_now();
     }
 }
@@ -631,7 +630,8 @@ pub fn start_call_audio_recording_for_call(
     tap.thread_id = thread_id;
     tap.is_group = is_group;
     tap.samples.clear();
-    tap.failed_exports.remove(&Some(expected_call_id));
+    tap.failed_exports
+        .retain(|e| e.call_id != Some(expected_call_id));
     tap.started_at = crate::login::unix_now();
     Ok(())
 }
@@ -641,10 +641,12 @@ pub fn call_audio_recording_status() -> (bool, u64) {
     let Ok(tap) = rx_audio_tap().lock() else {
         return (false, 0);
     };
-    let failed_len = tap
+    let failed_len: usize = tap
         .failed_exports
-        .get(&tap.call_id)
-        .map_or(0, |e| e.samples.len());
+        .iter()
+        .filter(|e| e.call_id == tap.call_id)
+        .map(|e| e.samples.len())
+        .sum();
     let total = failed_len.saturating_add(tap.samples.len());
     let ms = (total as u64 * 1000) / u64::from(SAMPLE_RATE);
     (tap.active, ms)
@@ -664,10 +666,12 @@ pub fn call_audio_recording_status_for_call(expected_call_id: Option<i64>) -> (b
     } else {
         0
     };
-    let failed_len = tap
+    let failed_len: usize = tap
         .failed_exports
-        .get(&Some(cid))
-        .map_or(0, |e| e.samples.len());
+        .iter()
+        .filter(|e| e.call_id == Some(cid))
+        .map(|e| e.samples.len())
+        .sum();
     let ms = ((live_len.saturating_add(failed_len) as u64) * 1000) / u64::from(SAMPLE_RATE);
     (active, ms)
 }
@@ -680,11 +684,12 @@ pub fn failed_rx_export_summary() -> FailedRxExportSummary {
     let mut entries: Vec<_> = tap
         .failed_exports
         .iter()
-        .map(|(cid, e)| {
+        .map(|e| {
             (
-                e.seq,
+                (e.seq, e.segment_id),
                 RetainedFailedExportInfo {
-                    call_id: *cid,
+                    segment_id: e.segment_id,
+                    call_id: e.call_id,
                     thread_id: e.thread_id.clone(),
                     is_group: e.is_group,
                     duration_ms: (e.samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE),
@@ -693,7 +698,7 @@ pub fn failed_rx_export_summary() -> FailedRxExportSummary {
         })
         .collect();
     entries.sort_by_key(|b| std::cmp::Reverse(b.0));
-    let total_samples: usize = tap.failed_exports.values().map(|e| e.samples.len()).sum();
+    let total_samples: usize = tap.failed_exports.iter().map(|e| e.samples.len()).sum();
     FailedRxExportSummary {
         retained: entries.into_iter().map(|(_, info)| info).collect(),
         total_retained_ms: (total_samples as u64 * 1000) / u64::from(SAMPLE_RATE),
@@ -707,12 +712,28 @@ pub fn lookup_failed_rx_export(call_id: Option<i64>) -> FailedExportLookup {
     let Ok(tap) = rx_audio_tap().lock() else {
         return FailedExportLookup::NotFound;
     };
-    if let Some(entry) = tap.failed_exports.get(&call_id) {
+    let matching: Vec<&FailedRxExport> = tap
+        .failed_exports
+        .iter()
+        .filter(|e| e.call_id == call_id)
+        .collect();
+    if !matching.is_empty() {
+        let latest = matching
+            .iter()
+            .max_by_key(|e| (e.seq, e.segment_id))
+            .copied()
+            .expect("matching non-empty");
+        let samples_len = if call_id.is_some() {
+            matching.iter().map(|e| e.samples.len()).sum()
+        } else {
+            latest.samples.len()
+        };
         return FailedExportLookup::Found(RetainedFailedExportInfo {
+            segment_id: latest.segment_id,
             call_id,
-            thread_id: entry.thread_id.clone(),
-            is_group: entry.is_group,
-            duration_ms: (entry.samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE),
+            thread_id: latest.thread_id.clone(),
+            is_group: latest.is_group,
+            duration_ms: (samples_len as u64 * 1000) / u64::from(SAMPLE_RATE),
         });
     }
     if let Some(ev) = tap
@@ -1187,94 +1208,141 @@ where
         .lock()
         .map_err(|_| anyhow!("RX export mutex poisoned"))?;
 
-    let (export_key, samples, export_len) = {
+    let (
+        target_key,
+        initial_gen,
+        meta_tid,
+        meta_grp,
+        consumed_segment_ids,
+        live_drained,
+        samples,
+    ) = {
         let mut tap = rx_audio_tap()
             .lock()
             .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+        if let Some(exp_cid) = expected_call_id {
+            if tap.call_id != Some(exp_cid) {
+                return Err(anyhow!(
+                    "Cuộc gọi #{exp_cid} không còn sở hữu bộ ghi âm hiện tại"
+                ));
+            }
+        }
         let target_key = match expected_call_id {
             Some(cid) => Some(cid),
-            None => {
-                if !tap.samples.is_empty()
-                    || tap.failed_exports.contains_key(&tap.call_id)
-                    || tap.failed_exports.is_empty()
-                {
-                    tap.call_id
-                } else {
-                    tap.failed_exports
-                        .keys()
-                        .next()
-                        .cloned()
-                        .unwrap_or(tap.call_id)
-                }
-            }
+            None => tap.call_id,
         };
-        if stop_recording && (expected_call_id.is_none() || tap.call_id == target_key) {
+        if stop_recording {
             tap.active = false;
         }
+        let initial_gen = tap.generation;
         let is_live_owner = tap.call_id == target_key;
-        if clear || stop_recording {
+        let (meta_tid, meta_grp) = match recording_meta {
+            Some((Some(tid), grp)) => (Some(tid), grp),
+            _ => (tap.thread_id.clone(), tap.is_group),
+        };
+
+        let mut matching_segments: Vec<(u64, u64, Vec<f32>)> = tap
+            .failed_exports
+            .iter()
+            .filter(|e| e.call_id == target_key)
+            .map(|e| (e.seq, e.segment_id, e.samples.clone()))
+            .collect();
+        matching_segments.sort_by_key(|(seq, seg_id, _)| (*seq, *seg_id));
+        if target_key.is_none() {
             if is_live_owner && !tap.samples.is_empty() {
-                let mut drained = std::mem::take(&mut tap.samples);
-                tap.next_failed_seq = tap.next_failed_seq.saturating_add(1).max(1);
-                let next_seq = tap.next_failed_seq;
-                let (meta_tid, meta_grp) = match recording_meta {
-                    Some((Some(tid), grp)) => (Some(tid), grp),
-                    _ => (tap.thread_id.clone(), tap.is_group),
-                };
-                {
-                    let entry =
-                        tap.failed_exports
-                            .entry(target_key)
-                            .or_insert_with(|| FailedRxExport {
-                                samples: Vec::new(),
-                                thread_id: meta_tid.clone(),
-                                is_group: meta_grp,
-                                seq: next_seq,
-                            });
-                    if meta_tid.is_some() {
-                        entry.thread_id = meta_tid;
-                        entry.is_group = meta_grp;
-                    }
-                    entry.seq = next_seq;
-                    let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(entry.samples.len());
-                    if avail > 0 {
-                        let take = drained.len().min(avail);
-                        entry.samples.extend(drained.drain(..take));
-                    }
+                matching_segments.clear();
+            } else if matching_segments.len() > 1 {
+                if let Some(latest) = matching_segments.pop() {
+                    matching_segments = vec![latest];
                 }
-                enforce_failed_exports_budget(&mut tap, target_key);
             }
-            let buf = tap
-                .failed_exports
-                .get(&target_key)
-                .map(|e| e.samples.clone())
-                .unwrap_or_default();
-            let len = buf.len();
-            (target_key, buf, len)
+        }
+
+        let mut retained_buf = Vec::new();
+        let mut consumed_ids = Vec::with_capacity(matching_segments.len());
+        for (_, seg_id, seg_samples) in matching_segments {
+            consumed_ids.push(seg_id);
+            retained_buf.extend(seg_samples);
+        }
+
+        if clear || stop_recording {
+            let live_drained = if is_live_owner && !tap.samples.is_empty() {
+                std::mem::take(&mut tap.samples)
+            } else {
+                Vec::new()
+            };
+            let mut combined = retained_buf;
+            let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(combined.len());
+            if avail > 0 && !live_drained.is_empty() {
+                let take = live_drained.len().min(avail);
+                combined.extend_from_slice(&live_drained[..take]);
+            }
+            (
+                target_key,
+                initial_gen,
+                meta_tid,
+                meta_grp,
+                consumed_ids,
+                live_drained,
+                combined,
+            )
         } else {
-            let mut buf = Vec::new();
-            if let Some(prev) = tap.failed_exports.get(&target_key) {
-                buf.extend_from_slice(&prev.samples);
-            }
             if is_live_owner {
-                buf.extend_from_slice(&tap.samples);
+                retained_buf.extend_from_slice(&tap.samples);
             }
-            (target_key, buf, 0)
+            (
+                target_key,
+                initial_gen,
+                meta_tid,
+                meta_grp,
+                Vec::new(),
+                Vec::new(),
+                retained_buf,
+            )
         }
     };
 
     let wav = encode_pcm_16k_to_wav(&samples);
-    let saved_path = write_wav(&wav)?;
-
-    if (clear || stop_recording) && export_len > 0 {
-        if let Ok(mut tap) = rx_audio_tap().lock() {
-            if let Some(entry) = tap.failed_exports.get_mut(&export_key) {
-                let drain_n = export_len.min(entry.samples.len());
-                entry.samples.drain(..drain_n);
-                if entry.samples.is_empty() {
-                    tap.failed_exports.remove(&export_key);
+    let saved_path = match write_wav(&wav) {
+        Ok(path) => path,
+        Err(err) => {
+            if (clear || stop_recording) && !live_drained.is_empty() {
+                if let Ok(mut tap) = rx_audio_tap().lock() {
+                    let retain_call_id = if initial_gen > 0
+                        && tap.generation == initial_gen
+                        && tap.call_id.is_some()
+                    {
+                        tap.call_id
+                    } else {
+                        target_key
+                    };
+                    let seg_id = next_segment_id(&mut tap);
+                    tap.next_failed_seq = tap.next_failed_seq.saturating_add(1).max(1);
+                    let next_seq = tap.next_failed_seq;
+                    let mut bounded = live_drained;
+                    if bounded.len() > MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
+                        let drop_n = bounded.len() - MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES;
+                        bounded.drain(..drop_n);
+                    }
+                    tap.failed_exports.push(FailedRxExport {
+                        segment_id: seg_id,
+                        call_id: retain_call_id,
+                        samples: bounded,
+                        thread_id: meta_tid,
+                        is_group: meta_grp,
+                        seq: next_seq,
+                    });
+                    enforce_failed_exports_budget(&mut tap, Some(seg_id));
                 }
             }
+            return Err(err);
+        }
+    };
+
+    if (clear || stop_recording) && !consumed_segment_ids.is_empty() {
+        if let Ok(mut tap) = rx_audio_tap().lock() {
+            tap.failed_exports
+                .retain(|e| !consumed_segment_ids.contains(&e.segment_id));
         }
     }
 
@@ -1342,7 +1410,7 @@ pub fn write_call_audio_recording_to_file(
 /// `expected_call_id` across call teardown.
 ///
 /// # Errors
-/// Returns an error if writing or flushing `file` fails.
+/// Returns an error if the call owner changed before export or if writing or flushing `file` fails.
 pub fn write_call_audio_recording_to_file_for_call(
     expected_call_id: Option<i64>,
     file: &mut std::fs::File,
@@ -1365,7 +1433,7 @@ pub fn write_call_audio_recording_to_file_for_call(
 /// export retained for later `retry_failed_call_audio_export_to_file`.
 ///
 /// # Errors
-/// Returns an error if writing or flushing `file` fails.
+/// Returns an error if the call owner changed before export or if writing or flushing `file` fails.
 pub fn write_call_audio_recording_to_file_for_call_with_meta(
     expected_call_id: Option<i64>,
     thread_id: Option<String>,
@@ -1388,6 +1456,163 @@ pub fn write_call_audio_recording_to_file_for_call_with_meta(
     )
 }
 
+/// Deterministic export wrapper allowing integration tests to inject custom WAV writers
+/// (e.g. to trigger `rebind_active_media_call_id` mid-write).
+///
+/// # Errors
+/// Propagates any live-owner mismatch or custom writer failure.
+pub fn export_call_audio_with_writer_for_test<F>(
+    expected_call_id: Option<i64>,
+    thread_id: Option<String>,
+    is_group: bool,
+    clear: bool,
+    stop_recording: bool,
+    write_wav: F,
+) -> Result<RecordedAudioInfo>
+where
+    F: FnOnce(&[u8]) -> Result<String>,
+{
+    export_call_audio_with(
+        expected_call_id,
+        Some((thread_id, is_group)),
+        clear,
+        stop_recording,
+        write_wav,
+    )
+}
+
+/// Retry writing a retained failed RX recording export to `file` while atomically validating
+/// `is_allowed(thread_id, is_group)` under the RX tap lock before reading any audio samples.
+///
+/// # Errors
+/// Returns an error if no authorized export is found (or if a matching export was evicted),
+/// if authorization is denied, or if writing `file` fails.
+pub fn retry_failed_call_audio_export_to_file_checked<F>(
+    expected_call_id: Option<i64>,
+    file: &mut std::fs::File,
+    output_path: &std::path::Path,
+    mut is_allowed: F,
+) -> Result<(RecordedAudioInfo, Option<i64>)>
+where
+    F: FnMut(Option<&str>, bool) -> bool,
+{
+    let _export_guard = rx_export_lock()
+        .lock()
+        .map_err(|_| anyhow!("RX export mutex poisoned"))?;
+
+    let (samples, consumed_segment_ids, exported_call_id) = {
+        let tap = rx_audio_tap()
+            .lock()
+            .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+        if let Some(cid) = expected_call_id {
+            let mut matching: Vec<&FailedRxExport> = tap
+                .failed_exports
+                .iter()
+                .filter(|e| e.call_id == Some(cid))
+                .collect();
+            if matching.is_empty() {
+                if let Some(ev) = tap
+                    .evicted_history
+                    .iter()
+                    .rev()
+                    .find(|e| e.call_id == Some(cid))
+                {
+                    if !is_allowed(ev.thread_id.as_deref(), ev.is_group) {
+                        return Err(anyhow!(
+                            "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm"
+                    ));
+                }
+                return Err(anyhow!("Không tìm thấy bản ghi âm lỗi nào cho call_id={cid}"));
+            }
+            matching.sort_by_key(|e| (e.seq, e.segment_id));
+            if matching
+                .iter()
+                .any(|e| !is_allowed(e.thread_id.as_deref(), e.is_group))
+            {
+                return Err(anyhow!(
+                    "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép"
+                ));
+            }
+            let mut buf = Vec::new();
+            let mut ids = Vec::with_capacity(matching.len());
+            for seg in matching {
+                ids.push(seg.segment_id);
+                buf.extend_from_slice(&seg.samples);
+            }
+            (buf, ids, Some(cid))
+        } else {
+            let mut by_recency: Vec<&FailedRxExport> = tap.failed_exports.iter().collect();
+            by_recency.sort_by_key(|e| std::cmp::Reverse((e.seq, e.segment_id)));
+            let Some(chosen) = by_recency
+                .into_iter()
+                .find(|e| is_allowed(e.thread_id.as_deref(), e.is_group))
+            else {
+                if tap
+                    .evicted_history
+                    .iter()
+                    .rev()
+                    .any(|e| is_allowed(e.thread_id.as_deref(), e.is_group))
+                {
+                    return Err(anyhow!(
+                        "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm"
+                    ));
+                }
+                return Err(anyhow!("Không tìm thấy bản ghi âm lỗi nào cần thử lại"));
+            };
+            if let Some(cid) = chosen.call_id {
+                let mut same_call: Vec<&FailedRxExport> = tap
+                    .failed_exports
+                    .iter()
+                    .filter(|e| e.call_id == Some(cid))
+                    .collect();
+                same_call.sort_by_key(|e| (e.seq, e.segment_id));
+                if same_call
+                    .iter()
+                    .any(|e| !is_allowed(e.thread_id.as_deref(), e.is_group))
+                {
+                    return Err(anyhow!(
+                        "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép"
+                    ));
+                }
+                let mut buf = Vec::new();
+                let mut ids = Vec::with_capacity(same_call.len());
+                for seg in same_call {
+                    ids.push(seg.segment_id);
+                    buf.extend_from_slice(&seg.samples);
+                }
+                (buf, ids, Some(cid))
+            } else {
+                (chosen.samples.clone(), vec![chosen.segment_id], None)
+            }
+        }
+    };
+
+    let wav = encode_pcm_16k_to_wav(&samples);
+    file.write_all(&wav)?;
+    file.flush()?;
+
+    if let Ok(mut tap) = rx_audio_tap().lock() {
+        tap.failed_exports
+            .retain(|e| !consumed_segment_ids.contains(&e.segment_id));
+    }
+
+    let duration_ms = (samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+    Ok((
+        RecordedAudioInfo {
+            path: output_path.display().to_string(),
+            duration_ms,
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            bytes: wav.len(),
+        },
+        exported_call_id,
+    ))
+}
+
 /// Retry writing a previously failed RX recording export to `file` without touching any active
 /// call's live RX tap buffer.
 ///
@@ -1398,52 +1623,11 @@ pub fn retry_failed_call_audio_export_to_file(
     file: &mut std::fs::File,
     output_path: &std::path::Path,
 ) -> Result<RecordedAudioInfo> {
-    let _export_guard = rx_export_lock()
-        .lock()
-        .map_err(|_| anyhow!("RX export mutex poisoned"))?;
-
-    let (samples, export_len) = {
-        let tap = rx_audio_tap()
-            .lock()
-            .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
-        let Some(entry) = tap.failed_exports.get(&expected_call_id) else {
-            if tap
-                .evicted_history
-                .iter()
-                .rev()
-                .any(|e| e.call_id == expected_call_id)
-            {
-                return Err(anyhow!(
-                    "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm"
-                ));
-            }
-            return Err(anyhow!("Không tìm thấy bản ghi âm lỗi nào cần thử lại"));
-        };
-        (entry.samples.clone(), entry.samples.len())
-    };
-
-    let wav = encode_pcm_16k_to_wav(&samples);
-    file.write_all(&wav)?;
-    file.flush()?;
-
-    if let Ok(mut tap) = rx_audio_tap().lock() {
-        if let Some(entry) = tap.failed_exports.get_mut(&expected_call_id) {
-            let drain_n = export_len.min(entry.samples.len());
-            entry.samples.drain(..drain_n);
-            if entry.samples.is_empty() {
-                tap.failed_exports.remove(&expected_call_id);
-            }
-        }
-    }
-
-    let duration_ms = (samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
-    Ok(RecordedAudioInfo {
-        path: output_path.display().to_string(),
-        duration_ms,
-        sample_rate: SAMPLE_RATE,
-        channels: 1,
-        bytes: wav.len(),
-    })
+    let (info, _) =
+        retry_failed_call_audio_export_to_file_checked(expected_call_id, file, output_path, |_, _| {
+            true
+        })?;
+    Ok(info)
 }
 
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).

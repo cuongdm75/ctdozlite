@@ -32,6 +32,15 @@ pub enum ThreadKeyResolution {
     NotFound,
 }
 
+/// Unambiguous stored thread type inferred from local SQLite metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferredThreadType {
+    Direct,
+    Group,
+    Ambiguous,
+    Unknown,
+}
+
 /// 1 tin trong hộp "Đã lưu" toàn cục (WaveA2). `due_at` epoch giây, 0 = không hẹn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SavedItem {
@@ -1876,6 +1885,8 @@ impl MessageStore {
         if raw.is_empty() {
             return Ok(None);
         }
+        let norm = normalize_store_thread_digits(raw);
+        let explicit_group = norm != raw;
         let mut stmt = self
             .conn
             .prepare("SELECT is_group FROM threads WHERE thread_id = ?1 LIMIT 1")?;
@@ -1883,11 +1894,76 @@ impl MessageStore {
             let mut rows = stmt.query_map(params![cand], |r| r.get::<_, Option<i64>>(0))?;
             if let Some(res) = rows.next() {
                 if let Some(flag) = res? {
-                    return Ok(Some(flag != 0));
+                    let is_grp = flag != 0;
+                    if explicit_group && cand != raw && !is_grp {
+                        continue;
+                    }
+                    return Ok(Some(is_grp));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Infer an unambiguous conversation type for `raw_tid` from stored SQLite metadata.
+    ///
+    /// # Errors
+    /// Returns an error if any SQLite query fails.
+    pub fn infer_unambiguous_thread_type(&self, raw_tid: &str) -> Result<InferredThreadType> {
+        let raw = raw_tid.trim();
+        if raw.is_empty() {
+            return Ok(InferredThreadType::Unknown);
+        }
+        let norm = normalize_store_thread_digits(raw);
+        let explicit_group_input = norm != raw;
+        let mut thread_stmt = self
+            .conn
+            .prepare("SELECT is_group FROM threads WHERE thread_id = ?1 LIMIT 1")?;
+        let mut msg_stmt = self
+            .conn
+            .prepare("SELECT 1 FROM messages WHERE thread_id = ?1 LIMIT 1")?;
+        let mut seen_direct = false;
+        let mut seen_group = false;
+        let mut seen_bare_msgs = false;
+        for cand in Self::group_thread_key_candidates(raw) {
+            let cand_explicit_group = normalize_store_thread_digits(&cand) != cand;
+            let mut rows = thread_stmt.query_map(params![&cand], |r| r.get::<_, Option<i64>>(0))?;
+            if let Some(res) = rows.next() {
+                match res? {
+                    Some(flag) => {
+                        if flag != 0 {
+                            seen_group = true;
+                        } else if !(explicit_group_input && cand != raw) {
+                            seen_direct = true;
+                        }
+                        continue;
+                    }
+                    None if cand_explicit_group => {
+                        seen_group = true;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            let has_msgs = msg_stmt
+                .query_map(params![&cand], |r| r.get::<_, i64>(0))?
+                .next()
+                .transpose()?
+                .is_some();
+            if has_msgs {
+                if cand_explicit_group {
+                    seen_group = true;
+                } else if !explicit_group_input {
+                    seen_bare_msgs = true;
+                }
+            }
+        }
+        Ok(match (seen_direct, seen_group, seen_bare_msgs) {
+            (true, true, _) | (false, true, true) => InferredThreadType::Ambiguous,
+            (true, false, _) => InferredThreadType::Direct,
+            (false, true, false) => InferredThreadType::Group,
+            (false, false, _) => InferredThreadType::Unknown,
+        })
     }
 
     /// Resolve a caller-supplied thread identifier (`raw_tid`) against stored `threads` and
@@ -1995,15 +2071,28 @@ impl MessageStore {
     /// Returns an error if the SQLite lookup fails.
     pub fn canonical_storage_thread_id(&self, raw_tid: &str, is_group: bool) -> Result<String> {
         let raw = raw_tid.trim();
+        let proposed = if is_group {
+            format!("group_{}", normalize_store_thread_digits(raw))
+        } else {
+            raw.to_string()
+        };
         match self.resolve_thread_id_typed(raw, Some(is_group))? {
             ThreadKeyResolution::Matched(existing) => Ok(existing),
-            ThreadKeyResolution::TypeMismatch { .. } | ThreadKeyResolution::NotFound => {
-                if is_group {
-                    Ok(format!("group_{}", normalize_store_thread_digits(raw)))
-                } else {
-                    Ok(raw.to_string())
+            ThreadKeyResolution::TypeMismatch {
+                existing_key,
+                existing_is_group,
+            } => {
+                if existing_key == proposed {
+                    anyhow::bail!(
+                        "Xung đột loại hội thoại trong SQLite cho khóa '{}': đang thuộc {} (yêu cầu {})",
+                        existing_key,
+                        if existing_is_group { "nhóm" } else { "cá nhân" },
+                        if is_group { "nhóm" } else { "cá nhân" }
+                    );
                 }
+                Ok(proposed)
             }
+            ThreadKeyResolution::NotFound => Ok(proposed),
         }
     }
 
@@ -2500,6 +2589,51 @@ impl MessageStore {
         Ok(list)
     }
 
+    /// Retrieve the newest `limit` messages for a thread ordered chronologically after
+    /// normalizing second-based epochs (`< 10_000_000_000`) to milliseconds before `LIMIT`.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn messages_for_normalized(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM (
+                 SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json,
+                        CASE WHEN ts <= 0 THEN 0 WHEN ts < 10000000000 THEN ts * 1000 ELSE ts END AS norm_ts,
+                        rowid AS rid
+                 FROM messages
+                 WHERE thread_id = ?1
+                 ORDER BY norm_ts DESC, rowid DESC
+                 LIMIT ?2
+             ) ORDER BY norm_ts ASC, rid ASC",
+        )?;
+
+        let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
+            let is_outgoing_num: i64 = row.get(7)?;
+            Ok(StoredMessage {
+                msg_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                sender_id: row.get(2).unwrap_or_default(),
+                sender_name: row.get(3).unwrap_or_default(),
+                text: row.get(4).unwrap_or_default(),
+                msg_type: row.get(5).unwrap_or_default(),
+                ts: row.get(6)?,
+                is_outgoing: is_outgoing_num != 0,
+                raw_json: row.get(8).unwrap_or_default(),
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
     /// Đếm toàn bộ tin đã lưu của 1 thread (không cap) — dùng cho thống kê nhóm.
     /// Bảng `messages` thiếu (DB cũ) → `Ok(0)` thay vì lỗi.
     pub fn count_messages(&self, thread_id: &str) -> Result<usize> {
@@ -2654,6 +2788,28 @@ impl MessageStore {
         threads: &mut Vec<Thread>,
         limit_per_thread: usize,
     ) -> Result<usize> {
+        self.hydrate_threads_inner(threads, limit_per_thread, false)
+    }
+
+    /// Hydrate `threads` using unit-normalized (`ms`) SQLite message selection and ordering so
+    /// mixed second/millisecond timestamps never drop newer messages during account export.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries or transaction execution fail.
+    pub fn hydrate_threads_normalized(
+        &self,
+        threads: &mut Vec<Thread>,
+        limit_per_thread: usize,
+    ) -> Result<usize> {
+        self.hydrate_threads_inner(threads, limit_per_thread, true)
+    }
+
+    fn hydrate_threads_inner(
+        &self,
+        threads: &mut Vec<Thread>,
+        limit_per_thread: usize,
+        normalize_ts: bool,
+    ) -> Result<usize> {
         crate::chat::deduplicate_threads(threads, None);
 
         let stored_threads = self.all_threads_with_contact_flag().unwrap_or_default();
@@ -2675,6 +2831,11 @@ impl MessageStore {
                     }
                 }
                 existing.is_group = existing.is_group || st.is_group;
+                if normalize_ts {
+                    existing.presentation.last_message_ts =
+                        crate::clock::normalize_ts_ms(existing.presentation.last_message_ts)
+                            .max(crate::clock::normalize_ts_ms(st.last_ts));
+                }
                 apply_stored_vanish(existing, &st, self);
                 // Khôi phục read-point đã lưu (#119, #565): chỉ tiến, không lùi.
                 // SQLite có thể giữ 100 trong khi RAM đã 200 (đọc tiếp sau hydrate):
@@ -2709,9 +2870,15 @@ impl MessageStore {
                 }
                 let is_placeholder =
                     crate::chat::is_placeholder_thread_name(&st.name, &st.thread_id);
+                let last_message_ts = if normalize_ts {
+                    crate::clock::normalize_ts_ms(st.last_ts)
+                } else {
+                    0
+                };
                 threads.push(Thread {
                     presentation: crate::chat::SidebarPresentation {
                         contact_name: st_contact_name,
+                        last_message_ts,
                         ..Default::default()
                     },
                     unread,
@@ -2746,7 +2913,8 @@ impl MessageStore {
 
         let mut loaded_count = 0;
         for t in threads.iter_mut() {
-            let (_, added) = self.hydrate_thread_messages(t, limit_per_thread, &mut owner_of)?;
+            let (_, added) =
+                self.hydrate_thread_messages_inner(t, limit_per_thread, &mut owner_of, normalize_ts)?;
             loaded_count += added;
         }
         drop(owner_of);
@@ -2787,17 +2955,19 @@ impl MessageStore {
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
-        let (raw_rows, _) = self.hydrate_thread_messages(thread, limit, &mut owner_of)?;
+        let (raw_rows, _) =
+            self.hydrate_thread_messages_inner(thread, limit, &mut owner_of, false)?;
         drop(owner_of);
         tx.commit()?;
         Ok(raw_rows)
     }
 
-    fn hydrate_thread_messages(
+    fn hydrate_thread_messages_inner(
         &self,
         t: &mut Thread,
         limit_per_thread: usize,
         owner_of: &mut rusqlite::Statement<'_>,
+        normalize_ts: bool,
     ) -> Result<(usize, usize)> {
         let mut loaded_count = 0;
         let before = t.messages.len();
@@ -2815,7 +2985,11 @@ impl MessageStore {
                 params![t.id],
             );
         }
-        let saved_msgs = self.messages_for(&t.id, limit_per_thread)?;
+        let saved_msgs = if normalize_ts {
+            self.messages_for_normalized(&t.id, limit_per_thread)?
+        } else {
+            self.messages_for(&t.id, limit_per_thread)?
+        };
         let raw_rows = saved_msgs.len();
         for sm in saved_msgs {
                 let time = if sm.ts > 0 {
@@ -3189,8 +3363,19 @@ impl MessageStore {
                 }
             }
         if !t.messages.is_empty() {
-            t.messages.sort_by_key(|m| m.ts);
+            if normalize_ts {
+                t.messages
+                    .sort_by_key(|m| crate::clock::normalize_ts_ms(m.ts));
+            } else {
+                t.messages.sort_by_key(|m| m.ts);
+            }
             if let Some(newest) = t.messages.last() {
+                if normalize_ts {
+                    let newest_norm = crate::clock::normalize_ts_ms(newest.ts);
+                    if newest_norm > crate::clock::normalize_ts_ms(t.presentation.last_message_ts) {
+                        t.presentation.last_message_ts = newest_norm;
+                    }
+                }
                 if !newest.text.is_empty() {
                     t.preview = newest.text.replace('\n', " ");
                     t.time = newest.time.clone();
@@ -3625,7 +3810,7 @@ impl From<&ChatMessage> for StoredMessage {
                 {
                     "chat.video".to_string()
                 }
-                _ if m.link_url.is_some() => "chat.link".to_string(),
+                _ if m.link_url.is_some() => "chat.recommended".to_string(),
                 _ => "chat.text".to_string(),
             }
         };

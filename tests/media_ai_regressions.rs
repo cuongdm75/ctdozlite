@@ -323,12 +323,10 @@ fn rx_failed_export_survives_call_teardown_and_succeeds_on_retry() {
         .write(true)
         .open(&retry_path)
         .unwrap();
-    let retry_info = media::write_call_audio_recording_to_file_for_call(
+    let retry_info = media::retry_failed_call_audio_export_to_file(
         Some(701),
         &mut retry_file,
         &retry_path,
-        true,
-        true,
     )
     .expect("retry export for torn-down call 701");
     assert_eq!(retry_info.duration_ms, 30);
@@ -409,6 +407,11 @@ fn stale_audio_generation_drops_tx_and_rx_access_when_new_call_rebinds() {
 
     assert!(stale_tx.read_frame(160).is_empty());
     assert_eq!(media::call_audio_queue_ms(), 10);
+
+    let mut fresh_tx = media::register_tx_inject_reader_for_gen(102);
+    assert_eq!(fresh_tx.read_frame(160).len(), 160);
+    assert_eq!(media::call_audio_queue_ms(), 0);
+    drop(stale_tx);
 }
 
 #[test]
@@ -486,3 +489,149 @@ fn start_call_audio_recording_for_call_errors_when_owner_mismatches() {
     media::set_active_media_call_owner(None, 0);
     assert!(media::start_call_audio_recording_for_call(7499, Some("u2".into()), false).is_err());
 }
+
+#[test]
+fn rebind_mid_export_commits_only_consumed_segment() {
+    let _g = MediaTestGuard::new("rebind-mid-export");
+
+    media::set_active_media_call_owner(Some(8102), 80);
+    media::start_call_audio_recording_for_call(8102, Some("u2".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(80, &[0.15f32; 480]);
+    assert!(media::export_call_audio_with_writer_for_test(
+        Some(8102),
+        Some("u2".into()),
+        false,
+        true,
+        true,
+        |_| Err(std::io::Error::other("disk full a").into()),
+    )
+    .is_err());
+
+    media::set_active_media_call_owner(Some(8101), 81);
+    media::start_call_audio_recording_for_call(8101, Some("u1".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(81, &[0.25f32; 480]);
+    assert!(media::export_call_audio_with_writer_for_test(
+        Some(8101),
+        Some("u1".into()),
+        false,
+        true,
+        false,
+        |_| Err(std::io::Error::other("disk full b").into()),
+    )
+    .is_err());
+
+    media::push_rx_audio_tap_samples_for_gen(81, &[0.35f32; 160]);
+    let summary_before = media::failed_rx_export_summary();
+    let seg_a = summary_before
+        .retained
+        .iter()
+        .find(|e| e.call_id == Some(8102))
+        .expect("segment A under 8102")
+        .segment_id;
+    let seg_b = summary_before
+        .retained
+        .iter()
+        .find(|e| e.call_id == Some(8101))
+        .expect("segment B under 8101")
+        .segment_id;
+    assert_ne!(seg_a, seg_b);
+
+    let info = media::export_call_audio_with_writer_for_test(
+        Some(8101),
+        Some("u1".into()),
+        false,
+        true,
+        false,
+        |wav| {
+            assert!(wav.starts_with(b"RIFF"));
+            media::rebind_active_media_call_id(8101, 8102, 81);
+            media::push_rx_audio_tap_samples_for_gen(81, &[0.45f32; 320]);
+            Ok("rebound.wav".into())
+        },
+    )
+    .expect("export should succeed across mid-write rebind");
+    assert_eq!(info.duration_ms, 40);
+
+    let summary_after = media::failed_rx_export_summary();
+    assert_eq!(summary_after.retained.len(), 1);
+    assert_eq!(summary_after.retained[0].segment_id, seg_a);
+    assert_eq!(summary_after.retained[0].call_id, Some(8102));
+    assert_eq!(summary_after.retained[0].duration_ms, 30);
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(8102)),
+        (true, 50)
+    );
+}
+
+#[test]
+fn successful_large_export_does_not_evict_retained_failed_exports() {
+    let _g = MediaTestGuard::new("large-ok-no-evict");
+
+    media::set_active_media_call_owner(Some(8201), 91);
+    media::start_call_audio_recording_for_call(8201, Some("u1".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(91, &[0.2f32; 480]);
+    assert!(media::export_call_audio_with_writer_for_test(
+        Some(8201),
+        Some("u1".into()),
+        false,
+        true,
+        true,
+        |_| Err(std::io::Error::other("disk full").into()),
+    )
+    .is_err());
+
+    media::set_active_media_call_owner(Some(8202), 92);
+    media::start_call_audio_recording_for_call(8202, Some("u2".into()), false).unwrap();
+    let full_budget_live = vec![0.1f32; media::MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES];
+    media::push_rx_audio_tap_samples_for_gen(92, &full_budget_live);
+
+    let info = media::export_call_audio_with_writer_for_test(
+        Some(8202),
+        Some("u2".into()),
+        false,
+        true,
+        true,
+        |wav| {
+            assert!(wav.starts_with(b"RIFF"));
+            Ok("large_ok.wav".into())
+        },
+    )
+    .expect("full-budget live export should succeed");
+    assert!(info.duration_ms >= 299_000);
+
+    let summary = media::failed_rx_export_summary();
+    assert_eq!(summary.evicted_count, 0);
+    assert_eq!(summary.retained.len(), 1);
+    assert_eq!(summary.retained[0].call_id, Some(8201));
+    assert_eq!(summary.retained[0].duration_ms, 30);
+}
+
+#[test]
+fn stale_call_scoped_stop_rejects_without_stopping_current_owner() {
+    let _g = MediaTestGuard::new("stale-stop-preserves-owner");
+
+    media::set_active_media_call_owner(Some(8301), 101);
+    media::start_call_audio_recording_for_call(8301, Some("u1".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(101, &[0.1f32; 160]);
+
+    media::set_active_media_call_owner(Some(8302), 102);
+    media::start_call_audio_recording_for_call(8302, Some("u2".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(102, &[0.3f32; 320]);
+
+    let err = media::export_call_audio_with_writer_for_test(
+        Some(8301),
+        Some("u1".into()),
+        false,
+        true,
+        true,
+        |_| Ok("should-not-write".into()),
+    )
+    .expect_err("stale call_id must be rejected when 8302 owns media");
+    assert!(!err.to_string().is_empty());
+
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(8302)),
+        (true, 20)
+    );
+}
+

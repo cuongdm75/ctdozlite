@@ -32,6 +32,8 @@ pub struct McpConfig {
     pub single_request: bool,
     /// When `true`, falls back to the empty-account database while no UIN is logged in yet.
     pub allow_empty_account_db_fallback: bool,
+    /// When `true` (default), account exports also merge cached threads from disk.
+    pub use_disk_thread_cache: bool,
 }
 
 impl Default for McpConfig {
@@ -48,6 +50,7 @@ impl Default for McpConfig {
             enable_background_sync: false,
             single_request: false,
             allow_empty_account_db_fallback: false,
+            use_disk_thread_cache: true,
         }
     }
 }

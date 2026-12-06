@@ -74,6 +74,27 @@ pub fn load_account_threads(uin: &str, db_path: &str, max_msgs: usize) -> Vec<Th
     threads
 }
 
+/// Load account threads for `/api/v1/export`, hydrating with unit-normalized (`ms`) SQLite
+/// message ordering and optionally skipping on-disk session thread caches for test isolation.
+pub fn load_account_threads_for_export(
+    uin: &str,
+    db_path: &str,
+    max_msgs: usize,
+    use_disk_thread_cache: bool,
+) -> Vec<Thread> {
+    let mut threads = if !use_disk_thread_cache {
+        Vec::new()
+    } else if !uin.is_empty() {
+        chat::load_threads_cache_for(uin)
+    } else {
+        chat::load_threads_cache()
+    };
+    if let Ok(store) = MessageStore::open(db_path) {
+        let _ = store.hydrate_threads_normalized(&mut threads, max_msgs);
+    }
+    threads
+}
+
 /// Default auto-reply configuration filename inside the active data directory.
 pub const AUTOREPLY_FILE: &str = "autoreply_rules.json";
 /// Default local HTTP API & MCP server port.
@@ -324,6 +345,7 @@ pub struct McpRuntime {
     pub subscriptions: Arc<std::sync::Mutex<HashSet<String>>>,
     pub log_level: Arc<std::sync::Mutex<String>>,
     pub download_hook: RwLock<Option<DownloadHook>>,
+    bound_thread_is_group: RwLock<Option<(u64, bool)>>,
     session_gen: AtomicU64,
     pending_poll_batch: Arc<Mutex<Option<PendingPollBatch>>>,
     poll_baseline: Arc<Mutex<(u64, String)>>,
@@ -355,6 +377,7 @@ impl McpRuntime {
             subscriptions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             log_level: Arc::new(std::sync::Mutex::new("info".to_string())),
             download_hook: RwLock::new(None),
+            bound_thread_is_group: RwLock::new(None),
             session_gen: AtomicU64::new(1),
             pending_poll_batch: Arc::new(Mutex::new(None)),
             poll_baseline: Arc::new(Mutex::new((0, String::new()))),
@@ -385,6 +408,61 @@ impl McpRuntime {
         });
 
         runtime
+    }
+
+    /// Return `true` after [`Self::shutdown`] has signaled runtime shutdown.
+    pub fn is_shutdown(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    /// Resolve and latch the direct-vs-group identity of `--thread` for the current session generation.
+    /// Rejects an ambiguous bare ID when SQLite stores both direct and group rows for it.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite lookup fails or the bound bare ID is ambiguous across direct and group rows.
+    pub async fn resolve_bound_thread_is_group(&self) -> std::result::Result<Option<bool>, String> {
+        let Some(ref bound) = self.config.bound_thread else {
+            return Ok(None);
+        };
+        if super::config::is_group_thread_alias(bound) {
+            return Ok(Some(true));
+        }
+        let ctx = self.snapshot_session_context().await;
+        if let Ok(guard) = self.bound_thread_is_group.read() {
+            if let Some((gen, latched)) = *guard {
+                if gen == ctx.gen {
+                    return Ok(Some(latched));
+                }
+            }
+        }
+        let resolved = if let Some(db) = ctx.db_path.clone() {
+            let bound_owned = bound.clone();
+            let inferred = tokio::task::spawn_blocking(move || {
+                MessageStore::open(&db)
+                    .and_then(|st| st.infer_unambiguous_thread_type(&bound_owned))
+            })
+            .await
+            .map_err(|e| format!("Lỗi tác vụ SQLite: {e}"))?
+            .map_err(|e| format!("Không thể xác định loại hội thoại ràng buộc: {e}"))?;
+            match inferred {
+                store::InferredThreadType::Direct | store::InferredThreadType::Unknown => false,
+                store::InferredThreadType::Group => true,
+                store::InferredThreadType::Ambiguous => {
+                    return Err(format!(
+                        "wrong_thread: Ràng buộc --thread '{bound}' không xác định rõ cá nhân hay nhóm (tồn tại cả hai loại trong SQLite); hãy chỉ định rõ 'group_{}' cho nhóm.",
+                        super::config::normalize_thread_key(bound)
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+        if self.current_session_gen() == ctx.gen {
+            if let Ok(mut guard) = self.bound_thread_is_group.write() {
+                *guard = Some((ctx.gen, resolved));
+            }
+        }
+        Ok(Some(resolved))
     }
 
     /// Install or clear a test download hook used instead of live HTTP sockets in `zalo_download_file`.
@@ -436,6 +514,9 @@ impl McpRuntime {
         *ps = (new_gen, PollState::default());
         *pending = None;
         *baseline = (0, String::new());
+        if let Ok(mut guard) = self.bound_thread_is_group.write() {
+            *guard = None;
+        }
         if let Ok(mut seen) = self.live_receipt_seen.lock() {
             seen.0.clear();
             seen.1.clear();
@@ -607,8 +688,9 @@ impl McpRuntime {
                     Err(anyhow::anyhow!("Lỗi tác vụ SQLite: {e}"))
                 }
             };
+            drop(_hold_poll_lock);
 
-            if let Err(Ok((done_ctx, outcome))) = tx.send(final_res) {
+            if let Ok((ref done_ctx, ref outcome)) = final_res {
                 if rt.current_session_gen() == done_ctx.gen {
                     let allowed_added = outcome
                         .inserted
@@ -618,8 +700,8 @@ impl McpRuntime {
                     if !outcome.is_baseline && !outcome.inserted.is_empty() {
                         emit_live_messages(
                             &rt,
-                            &done_ctx,
-                            outcome.inserted,
+                            done_ctx,
+                            outcome.inserted.clone(),
                             emit_autoreply_on_cancel,
                         )
                         .await;
@@ -633,6 +715,7 @@ impl McpRuntime {
                     }
                 }
             }
+            let _ = tx.send(final_res);
         });
 
         match rx.await {
@@ -647,6 +730,16 @@ impl McpRuntime {
         &self,
         live: Option<CallSnapshot>,
     ) -> (CallRuntimeState, Option<CallSnapshot>, Vec<String>) {
+        let (cs, live_out, frames, _) = self.filtered_call_view_redacted(live);
+        (cs, live_out, frames)
+    }
+
+    /// Thread-authorized view helper returning `(call_state, live_snapshot, available_frame_keys, redacted)`
+    /// where `redacted` is `true` whenever a disallowed live or cached call was stripped.
+    pub fn filtered_call_view_redacted(
+        &self,
+        live: Option<CallSnapshot>,
+    ) -> (CallRuntimeState, Option<CallSnapshot>, Vec<String>, bool) {
         let live_forbidden = live.as_ref().is_some_and(|snap| {
             let tid = if snap.thread_id.is_empty() {
                 snap.partner_id.as_str()
@@ -671,7 +764,7 @@ impl McpRuntime {
                 cam_on: cs.cam_on,
                 ..CallRuntimeState::default()
             };
-            return (redacted, None, Vec::new());
+            return (redacted, None, Vec::new(), true);
         }
 
         let mut visible_cids: Vec<i64> = Vec::new();
@@ -711,7 +804,7 @@ impl McpRuntime {
                 })
                 .unwrap_or_default()
         };
-        (cs, live, frame_keys)
+        (cs, live, frame_keys, false)
     }
 
     /// Signal all background loops and the call bridge to stop cleanly.
@@ -1222,28 +1315,7 @@ impl McpRuntime {
                     if ctx_peek.session.login.is_none() || ctx_peek.db_path.is_none() {
                         continue;
                     }
-                    if let Ok((ctx, outcome)) =
-                        rt.poll_sync_once_with_cancel_emit(false, true).await
-                    {
-                        if rt.current_session_gen() != ctx.gen {
-                            continue;
-                        }
-                        let allowed_added = outcome
-                            .inserted
-                            .iter()
-                            .filter(|(tid, ..)| rt.config.is_thread_allowed(tid))
-                            .count();
-                        if !outcome.is_baseline && !outcome.inserted.is_empty() {
-                            emit_live_messages(&rt, &ctx, outcome.inserted, true).await;
-                        }
-                        if allowed_added > 0 {
-                            rt.events.publish(
-                                "messages_synced",
-                                None,
-                                json!({ "added": allowed_added, "thread_count": outcome.thread_count }),
-                            );
-                        }
-                    }
+                    let _ = rt.poll_sync_once_with_cancel_emit(false, true).await;
                 }
             });
         }
@@ -1316,10 +1388,11 @@ impl McpRuntime {
                         let db_claim = db.clone();
                         let owner_claim = rt.scheduler_owner.clone();
                         let cfg_claim = Arc::clone(&rt.config);
+                        let claim_now = crate::login::unix_now();
                         let claim_res = tokio::task::spawn_blocking(move || {
                             scheduler::claim_next_due_scheduled_message_scoped(
                                 &db_claim,
-                                now_ts,
+                                claim_now,
                                 &owner_claim,
                                 |tid| cfg_claim.is_thread_allowed(tid),
                             )
@@ -1533,8 +1606,10 @@ async fn emit_live_messages(
         return;
     }
 
-    let allow_autoreply =
-        trigger_autoreply && !rt.config.read_only && rt.config.bound_thread.is_none();
+    let allow_autoreply = trigger_autoreply
+        && !rt.config.read_only
+        && rt.config.bound_thread.is_none()
+        && !rt.is_shutdown();
     let rules = if allow_autoreply {
         load_autoreply_rules()
     } else {
@@ -1567,9 +1642,9 @@ async fn emit_live_messages(
             }),
         );
 
-        if allow_autoreply && !sm.is_outgoing {
+        if allow_autoreply && !sm.is_outgoing && !rt.is_shutdown() {
             if let Some(matched) = match_autoreply_rule(&rules, &sm.text, is_group) {
-                if rt.current_session_gen() != ctx.gen {
+                if rt.current_session_gen() != ctx.gen || rt.is_shutdown() {
                     break;
                 }
                 let reply_text = matched.reply_text;

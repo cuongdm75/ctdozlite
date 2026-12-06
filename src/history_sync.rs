@@ -40,9 +40,15 @@ impl Drop for PhoneSyncV1Request {
     }
 }
 
-async fn persist_thread_snapshot(db_path: &str, snapshot: Thread) -> Result<usize> {
+async fn persist_thread_snapshot(
+    db_path: &str,
+    storage_key: &str,
+    mut snapshot: Thread,
+) -> Result<usize> {
     let acc_db = db_path.to_string();
+    let key = storage_key.to_string();
     tokio::task::spawn_blocking(move || {
+        snapshot.id = key;
         let n = store::persist_received_messages(
             &mut MessageStore::open(&acc_db)?,
             std::slice::from_ref(&snapshot),
@@ -78,19 +84,19 @@ pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> 
     let db_for_load = db_path.clone();
     let id_for_load = remote_id.clone();
     let mut loaded_thread = t.clone();
-    let (loaded_thread, oldest_db) = tokio::task::spawn_blocking(move || {
-        let oldest = MessageStore::open(&db_for_load).ok().and_then(|st| {
-            if let Ok(storage_key) =
-                st.canonical_storage_thread_id(&id_for_load, loaded_thread.is_group)
-            {
-                loaded_thread.id = storage_key;
-            }
-            let _ = st.hydrate_single_thread(&mut loaded_thread, 1000);
-            st.oldest_msg_id(&loaded_thread.id)
-        });
-        (loaded_thread, oldest)
-    })
-    .await?;
+    let (loaded_thread, storage_key, oldest_db) = tokio::task::spawn_blocking(
+        move || -> Result<(Thread, String, Option<String>)> {
+            let st = MessageStore::open(&db_for_load)?;
+            let storage_key =
+                st.canonical_storage_thread_id(&id_for_load, loaded_thread.is_group)?;
+            loaded_thread.id = storage_key.clone();
+            let _ = st.hydrate_single_thread(&mut loaded_thread, 1000)?;
+            let oldest = st.oldest_msg_id(&storage_key);
+            loaded_thread.id = id_for_load;
+            Ok((loaded_thread, storage_key, oldest))
+        },
+    )
+    .await??;
     *t = loaded_thread;
 
     let mut added = 0;
@@ -106,7 +112,7 @@ pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> 
         let before = t.messages.len();
         chat::merge_group_history(t, &resp);
         if t.messages.len() > before {
-            added += persist_thread_snapshot(&db_path, t.clone()).await?;
+            added += persist_thread_snapshot(&db_path, &storage_key, t.clone()).await?;
         }
         let (has_more, next_is_old, resp_cursor) = chat::parse_cloud_page_meta(&resp);
         if !has_more {
@@ -132,7 +138,7 @@ pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> 
         let before = t.messages.len();
         chat::merge_group_history(t, &resp);
         if t.messages.len() > before {
-            added += persist_thread_snapshot(&db_path, t.clone()).await?;
+            added += persist_thread_snapshot(&db_path, &storage_key, t.clone()).await?;
         }
         if t.messages.len() == before && !is_old && next_is_old && has_more {
             // Server signaled cold-storage pagination (`isOld = 1`) for this cursor; retry page once via getoldv2.

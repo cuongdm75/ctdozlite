@@ -121,7 +121,7 @@ impl MessageKind {
             "chat.voice" | "voice" => Self::Voice,
             "chat.sticker" | "sticker" => Self::Sticker,
             "chat.file" | "share.file" | "file" => Self::File,
-            "chat.recommended" | "link" => Self::Link,
+            "chat.recommended" | "chat.link" | "link" => Self::Link,
             "chat.location" | "chat.location.new" | "location" => Self::Location,
             "chat.contact" | "contact" => Self::Contact,
             "chat.gif" | "gif" => Self::Gif,

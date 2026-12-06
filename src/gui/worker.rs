@@ -1324,24 +1324,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let db_path = crate::store::db_path_for_account(&cur_uin);
                             let now_ts = crate::login::unix_now() as i64;
                             let recovered_count = match last_recovery.get(&db_path).copied() {
-                                None => match crate::scheduler::recover_stale_sending_messages(&db_path) {
-                                    Ok(n) => {
-                                        last_recovery.insert(db_path.clone(), now_ts);
-                                        n
-                                    }
-                                    Err(_) => 0,
-                                },
-                                Some(last_ts) if now_ts - last_ts >= 30 => {
-                                    match crate::scheduler::recover_aged_foreign_sending_messages(
-                                        &db_path,
-                                        "gui",
-                                        now_ts - 300,
-                                    ) {
-                                        Ok(n) => {
+                                None => {
+                                    let db_for_rec = db_path.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::scheduler::recover_stale_sending_messages(&db_for_rec)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(n)) => {
                                             last_recovery.insert(db_path.clone(), now_ts);
                                             n
                                         }
-                                        Err(_) => 0,
+                                        _ => 0,
+                                    }
+                                }
+                                Some(last_ts) if now_ts - last_ts >= 30 => {
+                                    let db_for_rec = db_path.clone();
+                                    let cutoff = now_ts - 300;
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::scheduler::recover_aged_foreign_sending_messages(
+                                            &db_for_rec,
+                                            "gui",
+                                            cutoff,
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(n)) => {
+                                            last_recovery.insert(db_path.clone(), now_ts);
+                                            n
+                                        }
+                                        _ => 0,
                                     }
                                 }
                                 Some(_) => 0,
@@ -3376,15 +3389,68 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         &mut updated_threads,
                                         crate::store::MessageStore::PRELOAD_MSGS,
                                     );
-                                    for synced in synced_threads {
-                                        if let Some(existing) =
-                                            updated_threads.iter_mut().find(|x| x.id == synced.id)
+                                    fn group_digits(raw: &str) -> &str {
+                                        let trimmed = raw.trim();
+                                        if let Some(rest) = trimmed.strip_prefix("group_") {
+                                            rest
+                                        } else if (trimmed.starts_with('g')
+                                            || trimmed.starts_with('G'))
+                                            && trimmed.len() > 1
+                                            && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
                                         {
-                                            crate::chat::merge_thread_into(existing, synced, false);
+                                            &trimmed[1..]
                                         } else {
-                                            updated_threads.push(synced);
+                                            trimmed
                                         }
                                     }
+                                    let same_thread =
+                                        |a: &crate::chat::Thread, b: &crate::chat::Thread| -> bool {
+                                            if a.is_group != b.is_group {
+                                                return false;
+                                            }
+                                            if a.is_group {
+                                                let ka = group_digits(&a.id);
+                                                let kb = group_digits(&b.id);
+                                                !ka.is_empty() && ka == kb
+                                            } else {
+                                                a.id == b.id
+                                            }
+                                        };
+                                    let mut reconciled: Vec<crate::chat::Thread> =
+                                        Vec::with_capacity(
+                                            updated_threads.len() + synced_threads.len(),
+                                        );
+                                    for t in updated_threads {
+                                        if let Some(existing) =
+                                            reconciled.iter_mut().find(|x| same_thread(x, &t))
+                                        {
+                                            let keep_incoming_id = existing.id.starts_with("group_")
+                                                && !t.id.starts_with("group_");
+                                            crate::chat::merge_thread_into(
+                                                existing,
+                                                t,
+                                                keep_incoming_id,
+                                            );
+                                        } else {
+                                            reconciled.push(t);
+                                        }
+                                    }
+                                    for synced in synced_threads {
+                                        if let Some(existing) =
+                                            reconciled.iter_mut().find(|x| same_thread(x, &synced))
+                                        {
+                                            let adopt_synced_id = existing.id.starts_with("group_")
+                                                && !synced.id.starts_with("group_");
+                                            crate::chat::merge_thread_into(
+                                                existing,
+                                                synced,
+                                                adopt_synced_id,
+                                            );
+                                        } else {
+                                            reconciled.push(synced);
+                                        }
+                                    }
+                                    let updated_threads = reconciled;
                                     crate::chat::save_threads_cache_for(&uin_cache, &updated_threads);
                                     updated_threads
                                 })

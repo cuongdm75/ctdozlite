@@ -87,6 +87,11 @@ impl McpEventBus {
         self.tx.subscribe()
     }
 
+    /// Return the number of currently active event subscribers.
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
     /// Query buffered events strictly newer than `since_cursor` that satisfy `allow_thread`,
     /// applying scope filtering before pagination and returning `(events, latest_cursor)`.
     pub fn events_since_scoped<F>(

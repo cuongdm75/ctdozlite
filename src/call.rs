@@ -2331,6 +2331,7 @@ pub enum MakeCallAckError {
 }
 
 impl MakeCallAckError {
+    /// Return the error text carried by either acknowledgement failure variant.
     pub fn message(&self) -> &str {
         match self {
             Self::Rejected(msg) | Self::TimedOut(msg) => msg.as_str(),
@@ -2342,6 +2343,15 @@ impl std::fmt::Display for MakeCallAckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.message())
     }
+}
+
+/// Structured outcome for [`CallBridge::answer_call_for_ack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerCallOutcome {
+    /// Signaling and local state transition completed before the wait deadline.
+    Completed,
+    /// Signaling is still in flight past the caller ack deadline; caller must reconcile via status.
+    Pending(String),
 }
 
 fn check_signal_response(resp: &Result<Value>, cmd: i64) -> Result<(), String> {
@@ -2482,7 +2492,6 @@ struct PendingDials {
     shutdown: bool,
     entries: HashMap<u64, PendingDialEntry>,
     installed_cids: HashMap<u64, i64>,
-    pre_cancelled: HashSet<u64>,
 }
 
 impl PendingDials {
@@ -2491,13 +2500,6 @@ impl PendingDials {
             self.installed_cids.retain(|&k, _| k + 32 > dial_id);
         }
         self.installed_cids.insert(dial_id, call_id);
-    }
-
-    fn record_pre_cancelled(&mut self, dial_id: u64) {
-        if self.pre_cancelled.len() >= 64 {
-            self.pre_cancelled.retain(|&k| k + 32 > dial_id);
-        }
-        self.pre_cancelled.insert(dial_id);
     }
 }
 
@@ -2565,10 +2567,11 @@ impl CallBridge {
                         ack,
                     } => {
                         let mut pd = pending_dials.lock().await;
-                        if let Ok(mut reserved) = reserved_dials_worker.lock() {
-                            reserved.remove(&dial_id);
-                        }
-                        if pd.pre_cancelled.remove(&dial_id) {
+                        let was_reserved = reserved_dials_worker
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut reserved| reserved.remove(&dial_id));
+                        if !was_reserved {
                             drop(pd);
                             if let Some(tx) = ack {
                                 let _ = tx.send(Err(
@@ -2740,6 +2743,15 @@ impl CallBridge {
                                         }
                                     }
 
+                                    if *dial_cancel_rx.borrow()
+                                        || {
+                                            let pd = pd_clone.lock().await;
+                                            pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                        }
+                                    {
+                                        return;
+                                    }
+
                                     // `ZaloCall.exe` (`0x0071712c`): Group Voice (5) -> typeRequest=0, Group Video (6) -> typeRequest=1
                                     let grp_call_type_wire: u8 = if is_video { 1 } else { 0 };
                                     let partners_str = serde_json::to_string(&partners_vec)
@@ -2766,7 +2778,23 @@ impl CallBridge {
                                         dispatch_send_signal(&s_snap, 12433, &req_12433).await;
                                     if let Ok(r) = &resp_res {
                                         if r.get("status").and_then(Value::as_i64) == Some(2) {
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                return;
+                                            }
                                             let _ = upgrade_session_for_group_call(&s_snap).await;
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                return;
+                                            }
                                             resp_res =
                                                 dispatch_send_signal(&s_snap, 12433, &req_12433)
                                                     .await;
@@ -2871,6 +2899,32 @@ impl CallBridge {
                                                 })
                                                 .unwrap_or_else(|| uid_str_to_u32(&my_uid) as u64);
                                             let host_call = host_call_u64.to_string();
+                                            let partners_str_after_12433 =
+                                                serde_json::to_string(&partners_vec)
+                                                    .unwrap_or_else(|_| partners_str.clone());
+                                            let cancel_req_12437 = json!({
+                                                "calleeId": host_call_u64,
+                                                "callId": real_call_id,
+                                                "callType": grp_call_type_wire,
+                                                "hostCall": host_call_u64,
+                                                "data": "",
+                                                "partners": partners_str_after_12433,
+                                                "groupId": clean_gid
+                                            });
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                             let group_id_u64 = resp
                                                 .get("groupId")
                                                 .and_then(|v| {
@@ -3001,9 +3055,75 @@ impl CallBridge {
                                                 "partners": partners_str_updated,
                                                 "groupId": clean_gid
                                             });
-                                            let _ =
-                                                dispatch_send_signal(&s_snap, 12434, &req_12434)
-                                                    .await;
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                if let Some(ref tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            let resp_12434 = dispatch_send_signal(
+                                                &s_snap, 12434, &req_12434,
+                                            )
+                                            .await;
+                                            if let Err(err_12434) =
+                                                check_signal_response(&resp_12434, 12434)
+                                            {
+                                                if let Some(ref tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                let should_emit = {
+                                                    let mut pd = pd_clone.lock().await;
+                                                    pd.entries.remove(&dial_id);
+                                                    !(pd.shutdown || *dial_cancel_rx.borrow())
+                                                };
+                                                if should_emit {
+                                                    let _ = gui_tx_clone
+                                                        .with_call_meta(
+                                                            Some(real_call_id),
+                                                            Some(partner_id),
+                                                        )
+                                                        .send(GuiEvent::CallRejected {
+                                                            code: -1,
+                                                            reason: err_12434,
+                                                        });
+                                                    ctx_clone.request_repaint();
+                                                }
+                                                return;
+                                            }
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                if let Some(ref tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                             let req_12098_init = json!({
                                                 "callId": real_call_id,
                                                 "hostCall": host_call_u64,
@@ -3843,7 +3963,7 @@ impl CallBridge {
 
                             drop(guard);
 
-                            let sig_res: Result<(), String> = if is_group {
+                            let group_meta = if is_group {
                                 let clean_gid = thread_id
                                     .trim_start_matches("group_")
                                     .trim_start_matches('g')
@@ -3859,45 +3979,82 @@ impl CallBridge {
                                 } else {
                                     group_partners_str.clone()
                                 };
-                                let ans_extra = json!({
-                                    "codec": codec_str,
-                                    "extendData": ext,
-                                    "rtcpAddress": rtcp_ip,
-                                    "rtpAddress": rtp_ip,
-                                    "status": 0
-                                });
-                                let req_12436 = json!({
-                                    "calleeId": host_val,
-                                    "callId": call_id,
-                                    "callType": grp_call_type_wire,
-                                    "hostCall": host_val,
-                                    "status": 0,
-                                    "session": sess_id,
-                                    "partners": partners_val,
-                                    "groupId": clean_gid,
-                                    "data": serde_json::to_string(&ans_extra).unwrap_or_default()
-                                });
-                                let r_12436 = check_signal_response(
-                                    &dispatch_send_signal(&s_snap, 12436, &req_12436).await,
-                                    12436,
-                                );
-                                if let Err(e) = r_12436 {
-                                    Err(e)
-                                } else {
-                                    let req_12043 = json!({
-                                        "callId": call_id,
-                                        "groupId": clean_gid,
-                                        "hostCall": host_val,
-                                        "status": 0,
-                                        "session": sess_id
-                                    });
-                                    let r_12043 = check_signal_response(
-                                        &dispatch_send_signal(&s_snap, 12043, &req_12043).await,
-                                        12043,
-                                    );
-                                    if let Err(e) = r_12043 {
-                                        Err(e)
-                                    } else {
+                                Some((clean_gid, host_val, grp_call_type_wire, partners_val))
+                            } else {
+                                None
+                            };
+
+                            let still_owns_invite = || async {
+                                let g = active_clone.lock().await;
+                                g.as_ref().is_some_and(|st| {
+                                    st.call_id == call_id
+                                        && st.audio_gen == audio_gen
+                                        && !st.is_caller
+                                        && !st.is_connected
+                                })
+                            };
+
+                            let mut joined_12436 = false;
+                            let mut joined_12043 = false;
+                            let sig_res: Result<(), String> = match tokio::time::timeout(
+                                std::time::Duration::from_secs(20),
+                                async {
+                                    if let Some((
+                                        ref clean_gid,
+                                        ref host_val,
+                                        grp_call_type_wire,
+                                        ref partners_val,
+                                    )) = group_meta
+                                    {
+                                        let ans_extra = json!({
+                                            "codec": codec_str,
+                                            "extendData": ext,
+                                            "rtcpAddress": rtcp_ip,
+                                            "rtpAddress": rtp_ip,
+                                            "status": 0
+                                        });
+                                        let req_12436 = json!({
+                                            "calleeId": host_val,
+                                            "callId": call_id,
+                                            "callType": grp_call_type_wire,
+                                            "hostCall": host_val,
+                                            "status": 0,
+                                            "session": sess_id,
+                                            "partners": partners_val,
+                                            "groupId": clean_gid,
+                                            "data": serde_json::to_string(&ans_extra).unwrap_or_default()
+                                        });
+                                        check_signal_response(
+                                            &dispatch_send_signal(&s_snap, 12436, &req_12436)
+                                                .await,
+                                            12436,
+                                        )?;
+                                        joined_12436 = true;
+                                        if !still_owns_invite().await {
+                                            return Err(
+                                                "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                    .into(),
+                                            );
+                                        }
+                                        let req_12043 = json!({
+                                            "callId": call_id,
+                                            "groupId": clean_gid,
+                                            "hostCall": host_val,
+                                            "status": 0,
+                                            "session": sess_id
+                                        });
+                                        check_signal_response(
+                                            &dispatch_send_signal(&s_snap, 12043, &req_12043)
+                                                .await,
+                                            12043,
+                                        )?;
+                                        joined_12043 = true;
+                                        if !still_owns_invite().await {
+                                            return Err(
+                                                "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                    .into(),
+                                            );
+                                        }
                                         let req_12098 = json!({
                                             "callId": call_id,
                                             "hostCall": host_val,
@@ -3906,51 +4063,48 @@ impl CallBridge {
                                             "videoState": if is_video && !cam_start_off { 1 } else { 0 },
                                             "params": ""
                                         });
-                                        let r_12098 = check_signal_response(
-                                            &dispatch_send_signal(&s_snap, 12098, &req_12098).await,
+                                        check_signal_response(
+                                            &dispatch_send_signal(&s_snap, 12098, &req_12098)
+                                                .await,
                                             12098,
-                                        );
-                                        if let Err(e) = r_12098 {
-                                            Err(e)
-                                        } else {
-                                            let mut req_402 = json!({
-                                                "callerId": caller_id,
-                                                "callId": call_id,
-                                                "status": 0,
-                                                "codec": codec_str,
-                                                "rtcpAddress": rtcp_ip,
-                                                "rtpAddress": rtp_ip,
-                                                "session_id": sess_id,
-                                            });
-                                            if !ext.is_empty() {
-                                                req_402["extendData"] = json!(ext);
-                                                req_402["subCommand"] = json!(3);
-                                            }
-                                            check_signal_response(
-                                                &dispatch_send_signal(&s_snap, 402, &req_402).await,
-                                                402,
-                                            )
+                                        )?;
+                                        if !still_owns_invite().await {
+                                            return Err(
+                                                "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                    .into(),
+                                            );
                                         }
+                                    } else if !still_owns_invite().await {
+                                        return Err(
+                                            "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                .into(),
+                                        );
                                     }
+                                    let mut req_402 = json!({
+                                        "callerId": caller_id,
+                                        "callId": call_id,
+                                        "status": 0,
+                                        "codec": codec_str,
+                                        "rtcpAddress": rtcp_ip,
+                                        "rtpAddress": rtp_ip,
+                                        "session_id": sess_id,
+                                    });
+                                    if !ext.is_empty() {
+                                        req_402["extendData"] = json!(ext);
+                                        req_402["subCommand"] = json!(3);
+                                    }
+                                    check_signal_response(
+                                        &dispatch_send_signal(&s_snap, 402, &req_402).await,
+                                        402,
+                                    )
+                                },
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    Err("Quá thời gian gửi tín hiệu trả lời cuộc gọi (20s)".into())
                                 }
-                            } else {
-                                let mut req_402 = json!({
-                                    "callerId": caller_id,
-                                    "callId": call_id,
-                                    "status": 0,
-                                    "codec": codec_str,
-                                    "rtcpAddress": rtcp_ip,
-                                    "rtpAddress": rtp_ip,
-                                    "session_id": sess_id,
-                                });
-                                if !ext.is_empty() {
-                                    req_402["extendData"] = json!(ext);
-                                    req_402["subCommand"] = json!(3);
-                                }
-                                check_signal_response(
-                                    &dispatch_send_signal(&s_snap, 402, &req_402).await,
-                                    402,
-                                )
                             };
 
                             let mut guard = active_clone.lock().await;
@@ -3962,6 +4116,33 @@ impl CallBridge {
                             });
                             if !matches_call {
                                 drop(guard);
+                                if joined_12436 || joined_12043 {
+                                    if let Some((
+                                        clean_gid,
+                                        host_val,
+                                        grp_call_type_wire,
+                                        partners_val,
+                                    )) = group_meta
+                                    {
+                                        let teardown_cmd =
+                                            if joined_12043 { 12438 } else { 12437 };
+                                        let teardown_req = json!({
+                                            "calleeId": host_val,
+                                            "callId": call_id,
+                                            "callType": grp_call_type_wire,
+                                            "hostCall": host_val,
+                                            "data": "",
+                                            "partners": partners_val,
+                                            "groupId": clean_gid
+                                        });
+                                        let _ = dispatch_send_signal(
+                                            &s_snap,
+                                            teardown_cmd,
+                                            &teardown_req,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 if let Some(tx) = ack {
                                     let _ = tx.send(Err(
                                         "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
@@ -3973,6 +4154,33 @@ impl CallBridge {
                             if let Err(sig_err) = sig_res {
                                 let abandoned = guard.take();
                                 drop(guard);
+                                if joined_12436 || joined_12043 {
+                                    if let Some((
+                                        clean_gid,
+                                        host_val,
+                                        grp_call_type_wire,
+                                        partners_val,
+                                    )) = group_meta
+                                    {
+                                        let teardown_cmd =
+                                            if joined_12043 { 12438 } else { 12437 };
+                                        let teardown_req = json!({
+                                            "calleeId": host_val,
+                                            "callId": call_id,
+                                            "callType": grp_call_type_wire,
+                                            "hostCall": host_val,
+                                            "data": "",
+                                            "partners": partners_val,
+                                            "groupId": clean_gid
+                                        });
+                                        let _ = dispatch_send_signal(
+                                            &s_snap,
+                                            teardown_cmd,
+                                            &teardown_req,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 drop(abandoned);
                                 let _ = ev_tx.send(GuiEvent::CallStateChanged("free".into()));
                                 let _ = ev_tx.send(GuiEvent::CallRejected {
@@ -4320,26 +4528,20 @@ impl CallBridge {
                         tokio::spawn(async move {
                             let s_snap = session_clone.lock().await.clone();
                             let (taken, dial_cancelled) = if let Some(dial_id) = expected_dial_id {
-                                let (mut entry_opt, installed_cid, pre_cancelled_hit) = {
+                                let (mut entry_opt, installed_cid, reserved_cancelled) = {
                                     let mut pd = pd_clone.lock().await;
                                     let entry_opt = pd.entries.remove(&dial_id);
                                     let installed_cid = pd.installed_cids.remove(&dial_id);
-                                    let pre_cancelled_hit =
+                                    let reserved_cancelled =
                                         if entry_opt.is_none() && installed_cid.is_none() {
-                                            let reserved_hit = reserved_clone
+                                            reserved_clone
                                                 .lock()
                                                 .ok()
-                                                .is_some_and(|mut r| r.remove(&dial_id));
-                                            if reserved_hit {
-                                                pd.record_pre_cancelled(dial_id);
-                                                true
-                                            } else {
-                                                false
-                                            }
+                                                .is_some_and(|mut r| r.remove(&dial_id))
                                         } else {
                                             false
                                         };
-                                    (entry_opt, installed_cid, pre_cancelled_hit)
+                                    (entry_opt, installed_cid, reserved_cancelled)
                                 };
                                 let mut had_dial = false;
                                 if let Some(mut entry) = entry_opt.take() {
@@ -4367,7 +4569,7 @@ impl CallBridge {
                                 };
                                 (
                                     taken_active,
-                                    had_dial || installed_cid.is_some() || pre_cancelled_hit,
+                                    had_dial || installed_cid.is_some() || reserved_cancelled,
                                 )
                             } else {
                                 let mut g = active_clone.lock().await;
@@ -4844,7 +5046,7 @@ impl CallBridge {
                                             &st.udp_rtp_sock,
                                             st.rtp_ip.parse::<std::net::SocketAddr>(),
                                         ) {
-                                            if st.is_group {
+                                            if st.is_native_group {
                                                 let pkt_gp = build_zrtp_group_ping_packet(
                                                     st.from_uid_u32,
                                                     st.relay_token,
@@ -4876,14 +5078,14 @@ impl CallBridge {
                                                 let _ = rsock.try_send_to(&pkt_p, target);
                                             }
                                         }
-                                        let is_group_call = st.is_group;
+                                        let is_native_group_call = st.is_native_group;
                                         let ev_tid = if st.thread_id.is_empty() {
                                             st.partner_id.clone()
                                         } else {
                                             st.thread_id.clone()
                                         };
                                         conn_ev_meta = Some((st.call_id, ev_tid.clone()));
-                                        if !(is_group_call
+                                        if !(is_native_group_call
                                             && st.media.is_some()
                                             && st.relay_token != 0)
                                         {
@@ -4941,7 +5143,7 @@ impl CallBridge {
                                         let cam_now = st.cam_enabled;
                                         let group_host_now = st.group_host_call.clone();
                                         let self_uid32_now = st.from_uid_u32;
-                                        if is_group_call {
+                                        if is_native_group_call {
                                             tokio::spawn(async move {
                                                 let host_val: Value = group_host_now
                                                     .parse::<u64>()
@@ -5904,16 +6106,17 @@ impl CallBridge {
         });
     }
 
-    /// Accept (`true`) or decline (`false`) incoming call `call_id`, waiting for engine confirmation.
+    /// Accept (`true`) or decline (`false`) incoming call `call_id`, waiting up to the local ack deadline.
+    /// Returns [`AnswerCallOutcome::Pending`] if signaling is still running remotely when the wait expires.
     ///
     /// # Errors
-    /// Returns an error if `call_id` changed, the call ended before handling, or the engine stopped.
+    /// Returns an error if `call_id` changed, remote signaling failed, or the engine stopped.
     pub async fn answer_call_for_ack(
         &self,
         call_id: i64,
         accept: bool,
         cam_start_off: bool,
-    ) -> Result<(), String> {
+    ) -> Result<AnswerCallOutcome, String> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -5928,9 +6131,13 @@ impl CallBridge {
             return Err("Call engine đã tắt".into());
         }
         match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(Ok(()))) => Ok(AnswerCallOutcome::Completed),
+            Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err("Call engine đã ngắt trước khi xác nhận trả lời".into()),
-            Err(_) => Err("Quá thời gian chờ xác nhận trả lời cuộc gọi".into()),
+            Err(_) => Ok(AnswerCallOutcome::Pending(
+                "Yêu cầu nhận cuộc gọi đang chờ máy chủ Zalo xác nhận; hãy kiểm tra lại zalo_call_status để đối chiếu."
+                    .into(),
+            )),
         }
     }
 

@@ -18,7 +18,7 @@ use super::config::{constant_time_eq, normalize_thread_key};
 use super::events::McpEvent;
 use super::protocol::handle_mcp_message;
 use super::runtime::{
-    load_account_threads, load_autoreply_rules_strict, replace_autoreply_rules,
+    load_account_threads_for_export, load_autoreply_rules_strict, replace_autoreply_rules,
     validate_autoreply_rule, AutoReplyRule, McpRuntime,
 };
 use super::tools;
@@ -972,11 +972,17 @@ async fn handle_rest_request_inner(
             let thread_id = thread_id.unwrap_or_default();
             if thread_id.trim().is_empty() {
                 let (uin, effective_db) = runtime.resolve_session_context().await;
+                let use_disk_cache = runtime.config.use_disk_thread_cache;
                 let (threads, scheduled) = match effective_db {
                     Some(db) => {
                         let cfg_allow = Arc::clone(&runtime.config);
                         tokio::task::spawn_blocking(move || {
-                            let mut threads = load_account_threads(&uin, &db, 50);
+                            let mut threads = load_account_threads_for_export(
+                                &uin,
+                                &db,
+                                50,
+                                use_disk_cache,
+                            );
                             threads.retain(|t| cfg_allow.is_thread_allowed(&t.id));
                             threads.sort_by(|a, b| {
                                 let a_ts = a
@@ -1018,7 +1024,9 @@ async fn handle_rest_request_inner(
                     }
                     None => (Vec::new(), Vec::new()),
                 };
-                let rules = if runtime.config.bound_thread.is_none() {
+                let rules = if runtime.config.bound_thread.is_none()
+                    && runtime.config.use_disk_thread_cache
+                {
                     tokio::task::spawn_blocking(|| {
                         load_autoreply_rules_strict().unwrap_or_default()
                     })
@@ -1423,6 +1431,12 @@ async fn write_http_response<S: AsyncWrite + Unpin>(
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
         ));
+        if extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Mcp-Session-Id"))
+        {
+            head.push_str("Access-Control-Expose-Headers: Mcp-Session-Id\r\n");
+        }
     }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes()).await;
@@ -1430,6 +1444,33 @@ async fn write_http_response<S: AsyncWrite + Unpin>(
         let _ = stream.write_all(body_bytes).await;
     }
     let _ = stream.flush().await;
+}
+
+async fn write_sse_chunk<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    bytes: &[u8],
+    shut: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shut.borrow() {
+        return false;
+    }
+    let write_fut = tokio::time::timeout(Duration::from_secs(10), async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    });
+    tokio::pin!(write_fut);
+    loop {
+        tokio::select! {
+            _ = shut.changed() => {
+                if *shut.borrow() {
+                    return false;
+                }
+            }
+            res = &mut write_fut => {
+                return matches!(res, Ok(Ok(())));
+            }
+        }
+    }
 }
 
 async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -1449,15 +1490,15 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     );
     if let Some(ref origin) = cors_origin {
         head.push_str(&format!(
-            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nVary: Origin\r\n"
         ));
     }
     head.push_str("\r\n");
-    if stream.write_all(head.as_bytes()).await.is_err() {
+    if !write_sse_chunk(&mut stream, head.as_bytes(), &mut shut).await {
         return;
     }
     let init_frame = ": ctdozlite-mcp stream ready\nevent: endpoint\ndata: /mcp\n\n";
-    if stream.write_all(init_frame.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+    if !write_sse_chunk(&mut stream, init_frame.as_bytes(), &mut shut).await {
         return;
     }
 
@@ -1473,7 +1514,7 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             }
             _ = keepalive.tick() => {
-                if stream.write_all(b": keepalive\n\n").await.is_err() || stream.flush().await.is_err() {
+                if !write_sse_chunk(&mut stream, b": keepalive\n\n", &mut shut).await {
                     break;
                 }
             }
@@ -1490,9 +1531,7 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                                 "params": { "uri": uri },
                             });
                             let sse_upd = format!("id: {}\nevent: message\ndata: {upd}\n\n", ev.cursor);
-                            if stream.write_all(sse_upd.as_bytes()).await.is_err()
-                                || stream.flush().await.is_err()
-                            {
+                            if !write_sse_chunk(&mut stream, sse_upd.as_bytes(), &mut shut).await {
                                 return;
                             }
                         }
@@ -1503,7 +1542,7 @@ async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         });
                         let data_line = payload.to_string();
                         let sse = format!("id: {}\nevent: message\ndata: {data_line}\n\n", ev.cursor);
-                        if stream.write_all(sse.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                        if !write_sse_chunk(&mut stream, sse.as_bytes(), &mut shut).await {
                             break;
                         }
                     }
