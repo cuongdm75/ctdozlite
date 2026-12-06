@@ -1314,7 +1314,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     tokio::spawn(async move {
                         let mut tick = tokio::time::interval(Duration::from_secs(2));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        let mut recovered_dbs = std::collections::HashSet::<String>::new();
+                        let mut last_recovery = std::collections::HashMap::<String, i64>::new();
                         loop {
                             tick.tick().await;
                             let cur_uin = crate::account_manager::active_uin();
@@ -1322,15 +1322,34 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
-                            if recovered_dbs.insert(db_path.clone())
-                                && crate::scheduler::recover_stale_sending_messages(&db_path)
-                                    .unwrap_or(0)
-                                    > 0
-                            {
+                            let now_ts = crate::login::unix_now() as i64;
+                            let recovered_count = match last_recovery.get(&db_path).copied() {
+                                None => match crate::scheduler::recover_stale_sending_messages(&db_path) {
+                                    Ok(n) => {
+                                        last_recovery.insert(db_path.clone(), now_ts);
+                                        n
+                                    }
+                                    Err(_) => 0,
+                                },
+                                Some(last_ts) if now_ts - last_ts >= 30 => {
+                                    match crate::scheduler::recover_aged_foreign_sending_messages(
+                                        &db_path,
+                                        "gui",
+                                        now_ts - 300,
+                                    ) {
+                                        Ok(n) => {
+                                            last_recovery.insert(db_path.clone(), now_ts);
+                                            n
+                                        }
+                                        Err(_) => 0,
+                                    }
+                                }
+                                Some(_) => 0,
+                            };
+                            if recovered_count > 0 {
                                 let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
                                 ctx_sched.request_repaint();
                             }
-                            let now_ts = crate::login::unix_now() as i64;
                             let due = crate::scheduler::claim_due_scheduled_messages(
                                 &db_path,
                                 now_ts,

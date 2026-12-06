@@ -20,6 +20,18 @@ pub struct StoredMessage {
     pub is_outgoing: bool,
     pub raw_json: String,
 }
+
+/// Outcome of resolving a caller-supplied thread identifier against persisted thread metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadKeyResolution {
+    Matched(String),
+    TypeMismatch {
+        existing_key: String,
+        existing_is_group: bool,
+    },
+    NotFound,
+}
+
 /// 1 tin trong hộp "Đã lưu" toàn cục (WaveA2). `due_at` epoch giây, 0 = không hẹn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SavedItem {
@@ -246,6 +258,7 @@ impl MessageStore {
                 raw_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_thread_ts ON messages(thread_id, ts);
+            -- Required by global keyset pagination ordered by (ts DESC, rowid DESC) in search_messages_filtered_scoped and list_attachments_scoped.
             CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
             CREATE TABLE IF NOT EXISTS threads (
                 thread_id TEXT PRIMARY KEY,
@@ -1837,6 +1850,23 @@ impl MessageStore {
         }
     }
 
+    fn group_thread_key_candidates(raw: &str) -> Vec<String> {
+        let norm = normalize_store_thread_digits(raw);
+        let mut candidates = Vec::with_capacity(5);
+        for c in [
+            raw.to_string(),
+            format!("group_{norm}"),
+            norm.to_string(),
+            format!("g{norm}"),
+            format!("G{norm}"),
+        ] {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        candidates
+    }
+
     /// Look up whether a stored thread is a group, checking `group_`/`g`/`G`/bare numeric aliases.
     ///
     /// # Errors
@@ -1846,31 +1876,103 @@ impl MessageStore {
         if raw.is_empty() {
             return Ok(None);
         }
-        let norm = normalize_store_thread_digits(raw);
-        let mut candidates = vec![raw.to_string()];
-        for c in [
-            format!("group_{norm}"),
-            norm.to_string(),
-            format!("g{norm}"),
-        ] {
-            if !candidates.contains(&c) {
-                candidates.push(c);
-            }
-        }
-        for cand in candidates {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT is_group FROM threads WHERE thread_id = ?1 LIMIT 1")?;
-            let mut rows = stmt.query_map(params![cand], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT is_group FROM threads WHERE thread_id = ?1 LIMIT 1")?;
+        for cand in Self::group_thread_key_candidates(raw) {
+            let mut rows = stmt.query_map(params![cand], |r| r.get::<_, Option<i64>>(0))?;
             if let Some(res) = rows.next() {
-                return Ok(Some(res?));
+                if let Some(flag) = res? {
+                    return Ok(Some(flag != 0));
+                }
             }
         }
         Ok(None)
     }
 
+    /// Resolve a caller-supplied thread identifier (`raw_tid`) against stored `threads` and
+    /// `messages`, distinguishing a conflicting conversation type from missing local history.
+    ///
+    /// # Errors
+    /// Returns an error if any SQLite query fails.
+    pub fn resolve_thread_id_typed(
+        &self,
+        raw_tid: &str,
+        expected_is_group: Option<bool>,
+    ) -> Result<ThreadKeyResolution> {
+        let raw = raw_tid.trim();
+        if raw.is_empty() {
+            return Ok(ThreadKeyResolution::NotFound);
+        }
+        let norm = normalize_store_thread_digits(raw);
+        let candidates = match expected_is_group {
+            Some(false) => {
+                let mut list = vec![raw.to_string()];
+                if norm != raw
+                    && !raw.starts_with("group_")
+                    && !(raw.starts_with('g') || raw.starts_with('G'))
+                {
+                    list.push(norm.to_string());
+                }
+                list
+            }
+            Some(true) | None => Self::group_thread_key_candidates(raw),
+        };
+
+        let mut conflicting_keys: Vec<String> = Vec::new();
+        let mut first_conflict: Option<(String, bool)> = None;
+        let mut thread_stmt = self
+            .conn
+            .prepare("SELECT thread_id, is_group FROM threads WHERE thread_id = ?1 LIMIT 1")?;
+        for cand in &candidates {
+            let mut rows = thread_stmt.query_map(params![cand], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
+            if let Some(res) = rows.next() {
+                let (tid, is_group_opt) = res?;
+                if let Some(flag) = is_group_opt {
+                    let row_is_group = flag != 0;
+                    if expected_is_group.is_none_or(|exp| exp == row_is_group) {
+                        return Ok(ThreadKeyResolution::Matched(tid));
+                    }
+                    if first_conflict.is_none() {
+                        first_conflict = Some((tid.clone(), row_is_group));
+                    }
+                    if !conflicting_keys.contains(cand) {
+                        conflicting_keys.push(cand.clone());
+                    }
+                    if !conflicting_keys.contains(&tid) {
+                        conflicting_keys.push(tid);
+                    }
+                }
+            }
+        }
+
+        let mut msg_stmt = self
+            .conn
+            .prepare("SELECT thread_id FROM messages WHERE thread_id = ?1 LIMIT 1")?;
+        for cand in &candidates {
+            if conflicting_keys.iter().any(|k| k == cand) {
+                continue;
+            }
+            let mut rows = msg_stmt.query_map(params![cand], |r| r.get::<_, String>(0))?;
+            if let Some(res) = rows.next() {
+                return Ok(ThreadKeyResolution::Matched(res?));
+            }
+        }
+
+        if let Some((existing_key, existing_is_group)) = first_conflict {
+            Ok(ThreadKeyResolution::TypeMismatch {
+                existing_key,
+                existing_is_group,
+            })
+        } else {
+            Ok(ThreadKeyResolution::NotFound)
+        }
+    }
+
     /// Resolve a caller-supplied thread identifier (`raw_tid`) to the canonical `thread_id` key
-    /// stored in SQLite, honoring `expected_is_group` to avoid colliding group and direct IDs.
+    /// stored in SQLite, returning `None` when absent or when stored metadata conflicts.
     ///
     /// # Errors
     /// Returns an error if the SQLite query fails.
@@ -1879,67 +1981,149 @@ impl MessageStore {
         raw_tid: &str,
         expected_is_group: Option<bool>,
     ) -> Result<Option<String>> {
+        match self.resolve_thread_id_typed(raw_tid, expected_is_group)? {
+            ThreadKeyResolution::Matched(key) => Ok(Some(key)),
+            ThreadKeyResolution::TypeMismatch { .. } | ThreadKeyResolution::NotFound => Ok(None),
+        }
+    }
+
+    /// Resolve the canonical local SQLite storage key for persisting a thread of known type.
+    /// Groups default to `group_<digits>` when no existing group row matches so they never
+    /// collide with a direct conversation sharing the same numeric ID.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite lookup fails.
+    pub fn canonical_storage_thread_id(&self, raw_tid: &str, is_group: bool) -> Result<String> {
         let raw = raw_tid.trim();
-        if raw.is_empty() {
-            return Ok(None);
-        }
-        let norm = normalize_store_thread_digits(raw);
-        let mut candidates = Vec::new();
-        match expected_is_group {
-            Some(false) => {
-                candidates.push(raw.to_string());
-                if norm != raw
-                    && !raw.starts_with("group_")
-                    && !(raw.starts_with('g') || raw.starts_with('G'))
-                {
-                    candidates.push(norm.to_string());
-                }
-            }
-            Some(true) | None => {
-                for c in [
-                    raw.to_string(),
-                    format!("group_{norm}"),
-                    norm.to_string(),
-                    format!("g{norm}"),
-                ] {
-                    if !candidates.contains(&c) {
-                        candidates.push(c);
-                    }
+        match self.resolve_thread_id_typed(raw, Some(is_group))? {
+            ThreadKeyResolution::Matched(existing) => Ok(existing),
+            ThreadKeyResolution::TypeMismatch { .. } | ThreadKeyResolution::NotFound => {
+                if is_group {
+                    Ok(format!("group_{}", normalize_store_thread_digits(raw)))
+                } else {
+                    Ok(raw.to_string())
                 }
             }
         }
-        for cand in &candidates {
-            if let Some(exp_group) = expected_is_group {
-                let mut stmt = self.conn.prepare(
-                    "SELECT thread_id FROM threads WHERE thread_id = ?1 AND is_group = ?2 LIMIT 1",
-                )?;
-                let mut rows = stmt.query_map(
-                    params![cand, if exp_group { 1i64 } else { 0i64 }],
-                    |r| r.get::<_, String>(0),
-                )?;
-                if let Some(res) = rows.next() {
-                    return Ok(Some(res?));
-                }
+    }
+
+    fn build_global_history_batch_sql(
+        where_clause: &str,
+        base_params: &[rusqlite::types::Value],
+        cursor: Option<(i64, i64)>,
+        batch_limit: i64,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut batch_sql = format!(
+            "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE 1 = 1{where_clause}"
+        );
+        let mut sql_params = base_params.to_vec();
+        if let Some((cur_ts, cur_rowid)) = cursor {
+            sql_params.push(rusqlite::types::Value::Integer(cur_ts));
+            let p_ts = sql_params.len();
+            sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
+            let p_rid = sql_params.len();
+            batch_sql.push_str(&format!(" AND (ts, rowid) < (?{p_ts}, ?{p_rid})"));
+        }
+        sql_params.push(rusqlite::types::Value::Integer(batch_limit));
+        batch_sql.push_str(&format!(
+            " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
+            sql_params.len()
+        ));
+        (batch_sql, sql_params)
+    }
+
+    fn build_search_messages_batch_query(
+        filter: &SearchFilter,
+        cursor: Option<(i64, i64)>,
+        batch_limit: i64,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut where_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(tid) = filter
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
+        }
+        if let Some(from_ts) = filter.from_ts {
+            base_params.push(rusqlite::types::Value::Integer(from_ts));
+            where_clause.push_str(&format!(" AND ts >= ?{}", base_params.len()));
+        }
+        if let Some(to_ts) = filter.to_ts {
+            base_params.push(rusqlite::types::Value::Integer(to_ts));
+            where_clause.push_str(&format!(" AND ts <= ?{}", base_params.len()));
+        }
+        if let Some(out_flag) = filter.is_outgoing {
+            base_params.push(rusqlite::types::Value::Integer(if out_flag {
+                1
             } else {
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT thread_id FROM threads WHERE thread_id = ?1 LIMIT 1")?;
-                let mut rows = stmt.query_map(params![cand], |r| r.get::<_, String>(0))?;
-                if let Some(res) = rows.next() {
-                    return Ok(Some(res?));
-                }
-            }
+                0
+            }));
+            where_clause.push_str(&format!(" AND is_outgoing = ?{}", base_params.len()));
         }
-        for cand in &candidates {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT thread_id FROM messages WHERE thread_id = ?1 LIMIT 1")?;
-            let mut rows = stmt.query_map(params![cand], |r| r.get::<_, String>(0))?;
-            if let Some(res) = rows.next() {
-                return Ok(Some(res?));
-            }
+        Self::build_global_history_batch_sql(&where_clause, &base_params, cursor, batch_limit)
+    }
+
+    fn build_list_attachments_batch_query(
+        thread_id: Option<&str>,
+        cursor: Option<(i64, i64)>,
+        batch_limit: i64,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut where_clause = String::new();
+        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
+            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
         }
-        Ok(None)
+        Self::build_global_history_batch_sql(&where_clause, &base_params, cursor, batch_limit)
+    }
+
+    fn explain_batch_query(
+        &self,
+        sql: &str,
+        params: &[rusqlite::types::Value],
+    ) -> Result<Vec<String>> {
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = self.conn.prepare(&explain_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            r.get::<_, String>(3)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Return the SQLite `EXPLAIN QUERY PLAN` lines for the production global message search query.
+    ///
+    /// # Errors
+    /// Returns an error if preparing or running `EXPLAIN QUERY PLAN` fails.
+    pub fn explain_search_messages_plan(
+        &self,
+        filter: &SearchFilter,
+        cursor: Option<(i64, i64)>,
+    ) -> Result<Vec<String>> {
+        let (sql, params) = Self::build_search_messages_batch_query(filter, cursor, 1000);
+        self.explain_batch_query(&sql, &params)
+    }
+
+    /// Return the SQLite `EXPLAIN QUERY PLAN` lines for the production attachment pagination query.
+    ///
+    /// # Errors
+    /// Returns an error if preparing or running `EXPLAIN QUERY PLAN` fails.
+    pub fn explain_list_attachments_plan(
+        &self,
+        thread_id: Option<&str>,
+        cursor: Option<(i64, i64)>,
+    ) -> Result<Vec<String>> {
+        let (sql, params) = Self::build_list_attachments_batch_query(thread_id, cursor, 1000);
+        self.explain_batch_query(&sql, &params)
     }
 
     /// Return the SQLite `EXPLAIN QUERY PLAN` lines for global history pagination queries.
@@ -1947,18 +2131,10 @@ impl MessageStore {
     /// # Errors
     /// Returns an error if preparing or running `EXPLAIN QUERY PLAN` fails.
     pub fn explain_global_history_plan(&self, with_cursor: bool) -> Result<Vec<String>> {
-        let sql = if with_cursor {
-            "EXPLAIN QUERY PLAN SELECT rowid, msg_id FROM messages WHERE 1 = 1 AND (ts, rowid) < (1000, 50) ORDER BY ts DESC, rowid DESC LIMIT 1000"
-        } else {
-            "EXPLAIN QUERY PLAN SELECT rowid, msg_id FROM messages WHERE 1 = 1 ORDER BY ts DESC, rowid DESC LIMIT 1000"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(3))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.explain_search_messages_plan(
+            &SearchFilter::default(),
+            with_cursor.then_some((1000, 50)),
+        )
     }
 
     /// Retrieve up to `limit` messages for a thread within an optional `(after_ts, before_ts)` window,
@@ -2052,34 +2228,6 @@ impl MessageStore {
     {
         const SCAN_BATCH: i64 = 1000;
 
-        let mut where_clause = String::new();
-        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(tid) = filter
-            .thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
-            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
-        }
-        if let Some(from_ts) = filter.from_ts {
-            base_params.push(rusqlite::types::Value::Integer(from_ts));
-            where_clause.push_str(&format!(" AND ts >= ?{}", base_params.len()));
-        }
-        if let Some(to_ts) = filter.to_ts {
-            base_params.push(rusqlite::types::Value::Integer(to_ts));
-            where_clause.push_str(&format!(" AND ts <= ?{}", base_params.len()));
-        }
-        if let Some(out_flag) = filter.is_outgoing {
-            base_params.push(rusqlite::types::Value::Integer(if out_flag {
-                1
-            } else {
-                0
-            }));
-            where_clause.push_str(&format!(" AND is_outgoing = ?{}", base_params.len()));
-        }
-
         let query_norm = normalize_search_text(&filter.query, filter.diacritic_insensitive);
         let sender_norm = filter
             .sender
@@ -2104,26 +2252,8 @@ impl MessageStore {
         let mut cursor: Option<(i64, i64)> = None;
 
         loop {
-            let mut batch_sql = format!(
-                "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-                 FROM messages
-                 WHERE 1 = 1{where_clause}"
-            );
-            let mut sql_params = base_params.clone();
-            if let Some((cur_ts, cur_rowid)) = cursor {
-                sql_params.push(rusqlite::types::Value::Integer(cur_ts));
-                let p_ts = sql_params.len();
-                sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
-                let p_rid = sql_params.len();
-                batch_sql.push_str(&format!(
-                    " AND (ts, rowid) < (?{p_ts}, ?{p_rid})"
-                ));
-            }
-            sql_params.push(rusqlite::types::Value::Integer(SCAN_BATCH));
-            batch_sql.push_str(&format!(
-                " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
-                sql_params.len()
-            ));
+            let (batch_sql, sql_params) =
+                Self::build_search_messages_batch_query(filter, cursor, SCAN_BATCH);
 
             let mut stmt = self.conn.prepare(&batch_sql)?;
             let rows = stmt.query_map(
@@ -2266,13 +2396,6 @@ impl MessageStore {
     {
         const SCAN_BATCH: i64 = 1000;
 
-        let mut where_clause = String::new();
-        let mut base_params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-            base_params.push(rusqlite::types::Value::Text(tid.to_string()));
-            where_clause.push_str(&format!(" AND thread_id = ?{}", base_params.len()));
-        }
-
         let kind_filter = kind
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
@@ -2284,26 +2407,8 @@ impl MessageStore {
         let mut cursor: Option<(i64, i64)> = None;
 
         loop {
-            let mut batch_sql = format!(
-                "SELECT rowid, msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-                 FROM messages
-                 WHERE 1 = 1{where_clause}"
-            );
-            let mut sql_params = base_params.clone();
-            if let Some((cur_ts, cur_rowid)) = cursor {
-                sql_params.push(rusqlite::types::Value::Integer(cur_ts));
-                let p_ts = sql_params.len();
-                sql_params.push(rusqlite::types::Value::Integer(cur_rowid));
-                let p_rid = sql_params.len();
-                batch_sql.push_str(&format!(
-                    " AND (ts, rowid) < (?{p_ts}, ?{p_rid})"
-                ));
-            }
-            sql_params.push(rusqlite::types::Value::Integer(SCAN_BATCH));
-            batch_sql.push_str(&format!(
-                " ORDER BY ts DESC, rowid DESC LIMIT ?{}",
-                sql_params.len()
-            ));
+            let (batch_sql, sql_params) =
+                Self::build_list_attachments_batch_query(thread_id, cursor, SCAN_BATCH);
 
             let mut stmt = self.conn.prepare(&batch_sql)?;
             let rows = stmt.query_map(
@@ -3728,11 +3833,19 @@ fn persist_threads_in_transaction(
 ) -> Result<usize> {
     // One transaction for the whole snapshot: in autocommit every row was its own fsync.
     store.conn.execute_batch("BEGIN")?;
-    let res = persist_threads_inner(store, threads, with_user_state, inserted);
-    store
-        .conn
-        .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    res
+    match persist_threads_inner(store, threads, with_user_state, inserted) {
+        Ok(n) => {
+            if let Err(e) = store.conn.execute_batch("COMMIT") {
+                let _ = store.conn.execute_batch("ROLLBACK");
+                return Err(e.into());
+            }
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = store.conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 fn persist_threads_inner(
     store: &mut MessageStore,

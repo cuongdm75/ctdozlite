@@ -7732,10 +7732,15 @@ pub fn is_cloud_stop_retry(err: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
-/// Call Zalo's native HTTP long-polling message endpoint (`getChatFromPolling`, cmd `99100`).
-///
-/// Uses a 12-second timeout matching `lp_chat` long-polling windows (`sync-v2-sub-worker.js:3498030`).
-pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result<Value> {
+enum PollingFetchOutcome {
+    Response(Value),
+    Timeout,
+}
+
+async fn get_chat_from_polling_outcome(
+    s: &Session,
+    state: &mut PollState,
+) -> Result<PollingFetchOutcome> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -7765,10 +7770,20 @@ pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result
                 }
             }
             state.update_from_response(&dec);
-            Ok(dec)
+            Ok(PollingFetchOutcome::Response(dec))
         }
         Ok(Err(e)) => Err(e),
-        Err(_) => Ok(json!({"error_code": 0, "data": {}})),
+        Err(_) => Ok(PollingFetchOutcome::Timeout),
+    }
+}
+
+/// Call Zalo's native HTTP long-polling message endpoint (`getChatFromPolling`, cmd `99100`).
+///
+/// Uses a 12-second timeout matching `lp_chat` long-polling windows (`sync-v2-sub-worker.js:3498030`).
+pub async fn get_chat_from_polling(s: &Session, state: &mut PollState) -> Result<Value> {
+    match get_chat_from_polling_outcome(s, state).await? {
+        PollingFetchOutcome::Response(dec) => Ok(dec),
+        PollingFetchOutcome::Timeout => Ok(json!({"error_code": 0, "data": {}})),
     }
 }
 
@@ -7784,14 +7799,20 @@ pub async fn poll_new_messages(
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let acc_db = crate::store::db_path_for_account(&uin);
     let snapshot = threads.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut store = crate::store::MessageStore::open(&acc_db)?;
-        let _ = crate::store::persist_threads(&mut store, &snapshot)?;
+    let persist_err = tokio::task::spawn_blocking(move || {
+        let sqlite_res = (|| -> Result<()> {
+            let mut store = crate::store::MessageStore::open(&acc_db)?;
+            let _ = crate::store::persist_threads(&mut store, &snapshot)?;
+            Ok(())
+        })();
         save_threads_cache_for(&uin, &snapshot);
-        Ok(())
+        sqlite_res.err()
     })
     .await
-    .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))??;
+    .map_err(|e| anyhow::anyhow!("persist_threads task panicked: {e}"))?;
+    if let Some(err) = persist_err {
+        crate::logger::log_error("chat::poll_new_messages_sqlite", &err.to_string());
+    }
     Ok(())
 }
 
@@ -7859,8 +7880,9 @@ pub async fn poll_new_messages_fetch_remote(
     let mut fetched_any_remote = false;
     // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
     for _ in 0..3 {
-        let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
-            break;
+        let lp_resp = match get_chat_from_polling_outcome(s, state).await {
+            Ok(PollingFetchOutcome::Response(resp)) => resp,
+            Ok(PollingFetchOutcome::Timeout) | Err(_) => break,
         };
         fetched_any_remote = true;
         merge_previews(threads, &lp_resp);

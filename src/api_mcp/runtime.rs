@@ -30,14 +30,38 @@ pub fn unix_now_ms() -> i64 {
         .unwrap_or_else(|_| crate::login::unix_now() * 1000)
 }
 
-/// Resolve the SQLite path for an active UIN, respecting an explicit non-empty `configured_db`.
-pub fn resolve_db_for_uin(uin: &str, configured_db: &str) -> Option<String> {
+/// Resolve the SQLite path for an active UIN, respecting an explicit non-empty `configured_db`
+/// and optionally falling back to the empty-account DB when `allow_empty_fallback` is `true`.
+pub fn resolve_db_for_uin_with_fallback(
+    uin: &str,
+    configured_db: &str,
+    allow_empty_fallback: bool,
+) -> Option<String> {
     if !configured_db.is_empty() {
         Some(configured_db.to_string())
+    } else if !uin.is_empty() {
+        Some(store::db_path_for_account(uin))
+    } else if allow_empty_fallback {
+        Some(store::db_path_for_account(""))
     } else {
-        (!uin.is_empty()).then(|| store::db_path_for_account(uin))
+        None
     }
 }
+
+/// Resolve the SQLite path for an active UIN, respecting an explicit non-empty `configured_db`.
+pub fn resolve_db_for_uin(uin: &str, configured_db: &str) -> Option<String> {
+    resolve_db_for_uin_with_fallback(uin, configured_db, false)
+}
+
+/// Injectable async downloader hook used by tests to stub HTTP attachment fetches without sockets.
+pub type DownloadHook = Arc<
+    dyn Fn(
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<Vec<u8>, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 /// Load account-scoped cached threads and merge SQLite message history.
 pub fn load_account_threads(uin: &str, db_path: &str, max_msgs: usize) -> Vec<Thread> {
@@ -264,12 +288,14 @@ impl Default for CallRuntimeState {
     }
 }
 
+#[derive(Clone)]
 struct PendingPollBatch {
     gen: u64,
     db_path: String,
     next_poll_state: PollState,
     threads: Vec<Thread>,
     fetched_remote: bool,
+    is_baseline: bool,
 }
 
 /// Outcome returned by [`McpRuntime::poll_sync_once`].
@@ -277,7 +303,10 @@ pub struct PollSyncOutcome {
     pub inserted: Vec<(String, String, bool, StoredMessage)>,
     pub thread_count: usize,
     pub fetched_remote: bool,
+    pub is_baseline: bool,
 }
+
+type PendingSentCleanupItem = (u64, String, i64, String);
 
 /// Shared headless runtime powering the MCP server and local REST API.
 pub struct McpRuntime {
@@ -294,9 +323,11 @@ pub struct McpRuntime {
     pub pending_qr: Arc<Mutex<Option<QrLogin>>>,
     pub subscriptions: Arc<std::sync::Mutex<HashSet<String>>>,
     pub log_level: Arc<std::sync::Mutex<String>>,
+    pub download_hook: RwLock<Option<DownloadHook>>,
     session_gen: AtomicU64,
     pending_poll_batch: Arc<Mutex<Option<PendingPollBatch>>>,
-    pending_sent_cleanup: Arc<Mutex<Vec<(String, i64, String)>>>,
+    poll_baseline: Arc<Mutex<(u64, String)>>,
+    pending_sent_cleanup: Arc<Mutex<Vec<PendingSentCleanupItem>>>,
     live_receipt_seen: Arc<std::sync::Mutex<(String, HashSet<String>)>>,
     scheduler_owner: String,
     workers_started: AtomicBool,
@@ -323,8 +354,10 @@ impl McpRuntime {
             pending_qr: Arc::new(Mutex::new(None)),
             subscriptions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             log_level: Arc::new(std::sync::Mutex::new("info".to_string())),
+            download_hook: RwLock::new(None),
             session_gen: AtomicU64::new(1),
             pending_poll_batch: Arc::new(Mutex::new(None)),
+            poll_baseline: Arc::new(Mutex::new((0, String::new()))),
             pending_sent_cleanup: Arc::new(Mutex::new(Vec::new())),
             live_receipt_seen: Arc::new(std::sync::Mutex::new((String::new(), HashSet::new()))),
             scheduler_owner: format!("mcp-{}", std::process::id()),
@@ -354,6 +387,13 @@ impl McpRuntime {
         runtime
     }
 
+    /// Install or clear a test download hook used instead of live HTTP sockets in `zalo_download_file`.
+    pub fn set_download_hook(&self, hook: Option<DownloadHook>) {
+        if let Ok(mut guard) = self.download_hook.write() {
+            *guard = hook;
+        }
+    }
+
     /// Return the current monotonic session generation counter.
     pub fn current_session_gen(&self) -> u64 {
         self.session_gen.load(Ordering::SeqCst)
@@ -364,7 +404,11 @@ impl McpRuntime {
         let s = self.session.lock().await;
         let gen = self.session_gen.load(Ordering::SeqCst);
         let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-        let db_path = resolve_db_for_uin(&uin, &self.db_path);
+        let db_path = resolve_db_for_uin_with_fallback(
+            &uin,
+            &self.db_path,
+            self.config.allow_empty_account_db_fallback,
+        );
         SessionContext {
             gen,
             session: s.clone(),
@@ -379,18 +423,26 @@ impl McpRuntime {
         (ctx.uin, ctx.db_path)
     }
 
-    /// Atomically install a new logged-in or switched session, advancing `session_gen` and clearing
-    /// per-account polling caches while holding the session lock.
+    /// Atomically install a new logged-in or switched session, acquiring all polling locks
+    /// upfront (`session -> poll_state -> pending_poll_batch -> poll_baseline`) so cancellation
+    /// cannot split `session_gen` and cursor state.
     pub async fn replace_session(&self, new_session: Session) {
         let mut s = self.session.lock().await;
+        let mut ps = self.poll_state.lock().await;
+        let mut pending = self.pending_poll_batch.lock().await;
+        let mut baseline = self.poll_baseline.lock().await;
         *s = new_session;
         let new_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.poll_state.lock().await = (new_gen, PollState::default());
-        *self.pending_poll_batch.lock().await = None;
+        *ps = (new_gen, PollState::default());
+        *pending = None;
+        *baseline = (0, String::new());
         if let Ok(mut seen) = self.live_receipt_seen.lock() {
             seen.0.clear();
             seen.1.clear();
         }
+        drop(baseline);
+        drop(pending);
+        drop(ps);
         drop(s);
     }
 
@@ -400,16 +452,35 @@ impl McpRuntime {
     /// # Errors
     /// Returns an error if the session is logged out, changed mid-sync, or SQLite/remote fetch fails.
     pub async fn poll_sync_once(
-        &self,
+        self: &Arc<Self>,
         is_baseline: bool,
     ) -> Result<(SessionContext, PollSyncOutcome)> {
-        let _poll_guard = self.poll_lock.lock().await;
+        self.poll_sync_once_with_cancel_emit(is_baseline, false)
+            .await
+    }
+
+    /// Variant of [`Self::poll_sync_once`] that survives caller future cancellation during SQLite
+    /// persistence and publishes committed live events even when the caller drops the future.
+    ///
+    /// # Errors
+    /// Returns an error if the session is logged out, changed mid-sync, or SQLite/remote fetch fails.
+    pub async fn poll_sync_once_with_cancel_emit(
+        self: &Arc<Self>,
+        force_baseline: bool,
+        emit_autoreply_on_cancel: bool,
+    ) -> Result<(SessionContext, PollSyncOutcome)> {
+        let poll_guard = Arc::clone(&self.poll_lock).lock_owned().await;
         let ctx = self.snapshot_session_context().await;
         if ctx.session.login.is_none() {
             anyhow::bail!("Chưa đăng nhập phiên Zalo");
         }
         let Some(db) = ctx.db_path.clone() else {
             anyhow::bail!("Chưa xác định được cơ sở dữ liệu tài khoản");
+        };
+
+        let effective_baseline = {
+            let bl = self.poll_baseline.lock().await;
+            force_baseline || bl.0 != ctx.gen || bl.1 != ctx.uin
         };
 
         let pending_opt = {
@@ -420,12 +491,53 @@ impl McpRuntime {
             {
                 *slot = None;
             }
-            slot.take()
+            slot.clone()
         };
 
-        if let Some(pending) = pending_opt {
+        let (threads, ps, fetched_remote, was_pending, batch_is_baseline) = if let Some(pending) =
+            pending_opt
+        {
+            (
+                pending.threads,
+                pending.next_poll_state,
+                pending.fetched_remote,
+                true,
+                pending.is_baseline || effective_baseline,
+            )
+        } else {
+            let db_read = db.clone();
+            let uin_read = ctx.uin.clone();
+            let mut threads =
+                tokio::task::spawn_blocking(move || load_account_threads(&uin_read, &db_read, 10))
+                    .await
+                    .unwrap_or_default();
+
+            let mut ps = {
+                let ps_guard = self.poll_state.lock().await;
+                if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
+                    anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+                }
+                if effective_baseline {
+                    PollState::default()
+                } else {
+                    ps_guard.1.clone()
+                }
+            };
+
+            let fetched_remote =
+                chat::poll_new_messages_fetch_remote(&ctx.session, &mut ps, &mut threads).await?;
+            if self.current_session_gen() != ctx.gen {
+                anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+            }
+            (threads, ps, fetched_remote, false, effective_baseline)
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            let _hold_poll_lock = poll_guard;
             let db_save = db.clone();
-            let threads_to_save = pending.threads.clone();
+            let threads_to_save = threads.clone();
             let save_res = tokio::task::spawn_blocking(
                 move || -> Result<Vec<(String, String, bool, StoredMessage)>> {
                     let mut store = MessageStore::open(&db_save)?;
@@ -436,121 +548,96 @@ impl McpRuntime {
                 },
             )
             .await;
-            match save_res {
+
+            let final_res: Result<(SessionContext, PollSyncOutcome)> = match save_res {
                 Ok(Ok(inserted)) => {
-                    let mut ps_guard = self.poll_state.lock().await;
-                    if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
-                        anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
+                    let mut ps_guard = rt.poll_state.lock().await;
+                    let mut pending_guard = rt.pending_poll_batch.lock().await;
+                    let mut baseline_guard = rt.poll_baseline.lock().await;
+                    if ps_guard.0 != ctx.gen || rt.current_session_gen() != ctx.gen {
+                        Err(anyhow::anyhow!("Phiên Zalo vừa thay đổi trong khi đồng bộ"))
+                    } else {
+                        *ps_guard = (ctx.gen, ps);
+                        *pending_guard = None;
+                        if fetched_remote {
+                            *baseline_guard = (ctx.gen, ctx.uin.clone());
+                        }
+                        drop(baseline_guard);
+                        drop(pending_guard);
+                        drop(ps_guard);
+                        let thread_count = threads
+                            .iter()
+                            .filter(|t| rt.config.is_thread_allowed(&t.id))
+                            .count();
+                        Ok((
+                            ctx.clone(),
+                            PollSyncOutcome {
+                                inserted,
+                                thread_count,
+                                fetched_remote,
+                                is_baseline: batch_is_baseline,
+                            },
+                        ))
                     }
-                    *ps_guard = (ctx.gen, pending.next_poll_state);
-                    let thread_count = pending
-                        .threads
-                        .iter()
-                        .filter(|t| self.config.is_thread_allowed(&t.id))
-                        .count();
-                    return Ok((
-                        ctx,
-                        PollSyncOutcome {
-                            inserted,
-                            thread_count,
-                            fetched_remote: pending.fetched_remote,
-                        },
-                    ));
                 }
                 Ok(Err(e)) => {
-                    if self.current_session_gen() == ctx.gen {
-                        *self.pending_poll_batch.lock().await = Some(pending);
+                    if !was_pending && fetched_remote && rt.current_session_gen() == ctx.gen {
+                        *rt.pending_poll_batch.lock().await = Some(PendingPollBatch {
+                            gen: ctx.gen,
+                            db_path: db,
+                            next_poll_state: ps,
+                            threads,
+                            fetched_remote,
+                            is_baseline: batch_is_baseline,
+                        });
                     }
-                    return Err(e);
+                    Err(e)
                 }
                 Err(e) => {
-                    if self.current_session_gen() == ctx.gen {
-                        *self.pending_poll_batch.lock().await = Some(pending);
+                    if !was_pending && fetched_remote && rt.current_session_gen() == ctx.gen {
+                        *rt.pending_poll_batch.lock().await = Some(PendingPollBatch {
+                            gen: ctx.gen,
+                            db_path: db,
+                            next_poll_state: ps,
+                            threads,
+                            fetched_remote,
+                            is_baseline: batch_is_baseline,
+                        });
                     }
-                    return Err(anyhow::anyhow!("Lỗi tác vụ SQLite: {e}"));
+                    Err(anyhow::anyhow!("Lỗi tác vụ SQLite: {e}"))
+                }
+            };
+
+            if let Err(Ok((done_ctx, outcome))) = tx.send(final_res) {
+                if rt.current_session_gen() == done_ctx.gen {
+                    let allowed_added = outcome
+                        .inserted
+                        .iter()
+                        .filter(|(tid, ..)| rt.config.is_thread_allowed(tid))
+                        .count();
+                    if !outcome.is_baseline && !outcome.inserted.is_empty() {
+                        emit_live_messages(
+                            &rt,
+                            &done_ctx,
+                            outcome.inserted,
+                            emit_autoreply_on_cancel,
+                        )
+                        .await;
+                    }
+                    if allowed_added > 0 {
+                        rt.events.publish(
+                            "messages_synced",
+                            None,
+                            json!({ "added": allowed_added, "thread_count": outcome.thread_count }),
+                        );
+                    }
                 }
             }
-        }
+        });
 
-        let db_read = db.clone();
-        let uin_read = ctx.uin.clone();
-        let mut threads =
-            tokio::task::spawn_blocking(move || load_account_threads(&uin_read, &db_read, 10))
-                .await
-                .unwrap_or_default();
-
-        let mut ps = {
-            let ps_guard = self.poll_state.lock().await;
-            if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
-                anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
-            }
-            if is_baseline {
-                PollState::default()
-            } else {
-                ps_guard.1.clone()
-            }
-        };
-
-        let fetched_remote =
-            chat::poll_new_messages_fetch_remote(&ctx.session, &mut ps, &mut threads).await?;
-        if self.current_session_gen() != ctx.gen {
-            anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
-        }
-
-        let db_save = db.clone();
-        let threads_to_save = threads.clone();
-        let save_res = tokio::task::spawn_blocking(
-            move || -> Result<Vec<(String, String, bool, StoredMessage)>> {
-                let mut store = MessageStore::open(&db_save)?;
-                store::persist_threads_returning_new_preserving_local(&mut store, &threads_to_save)
-            },
-        )
-        .await;
-
-        match save_res {
-            Ok(Ok(inserted)) => {
-                let mut ps_guard = self.poll_state.lock().await;
-                if ps_guard.0 != ctx.gen || self.current_session_gen() != ctx.gen {
-                    anyhow::bail!("Phiên Zalo vừa thay đổi trong khi đồng bộ");
-                }
-                *ps_guard = (ctx.gen, ps);
-                let thread_count = threads
-                    .iter()
-                    .filter(|t| self.config.is_thread_allowed(&t.id))
-                    .count();
-                Ok((
-                    ctx,
-                    PollSyncOutcome {
-                        inserted,
-                        thread_count,
-                        fetched_remote,
-                    },
-                ))
-            }
-            Ok(Err(e)) => {
-                if fetched_remote && self.current_session_gen() == ctx.gen {
-                    *self.pending_poll_batch.lock().await = Some(PendingPollBatch {
-                        gen: ctx.gen,
-                        db_path: db,
-                        next_poll_state: ps,
-                        threads,
-                        fetched_remote,
-                    });
-                }
-                Err(e)
-            }
-            Err(e) => {
-                if fetched_remote && self.current_session_gen() == ctx.gen {
-                    *self.pending_poll_batch.lock().await = Some(PendingPollBatch {
-                        gen: ctx.gen,
-                        db_path: db,
-                        next_poll_state: ps,
-                        threads,
-                        fetched_remote,
-                    });
-                }
-                Err(anyhow::anyhow!("Lỗi tác vụ SQLite: {e}"))
-            }
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => anyhow::bail!("Tác vụ đồng bộ bị hủy"),
         }
     }
 
@@ -851,7 +938,7 @@ impl McpRuntime {
             }
             CallEvent::VideoFrameCleared { call_id, key } => {
                 if let Ok(mut frames) = self.video_frames.write() {
-                    if frames.get(&key).is_some_and(|f| f.call_id == call_id) {
+                    if call_id.is_none() || frames.get(&key).is_some_and(|f| f.call_id == call_id) {
                         frames.remove(&key);
                     }
                 }
@@ -905,6 +992,59 @@ impl McpRuntime {
                 self.events.publish("status", eff_tid, payload);
             }
         }
+    }
+
+    /// Retry pending SQLite scheduled-message cleanup items, suppressing stale-session events
+    /// after session replacement.
+    pub async fn flush_pending_sent_cleanup(&self) {
+        let pending_cleanup = {
+            let mut guard = self.pending_sent_cleanup.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        if pending_cleanup.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for (item_gen, item_db, item_id, item_tid) in pending_cleanup {
+            let db_ret = item_db.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                scheduler::mark_scheduled_sent(&db_ret, item_id).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                if self.current_session_gen() == item_gen
+                    && self.config.is_thread_allowed(&item_tid)
+                {
+                    self.events.publish(
+                        "scheduled_updated",
+                        Some(item_tid),
+                        json!({ "id": item_id, "status": "sent" }),
+                    );
+                }
+            } else {
+                remaining.push((item_gen, item_db, item_id, item_tid));
+            }
+        }
+        if !remaining.is_empty() {
+            let mut guard = self.pending_sent_cleanup.lock().await;
+            remaining.extend(std::mem::take(&mut *guard));
+            *guard = remaining;
+        }
+    }
+
+    /// Queue a pending sent cleanup item for deterministic unit testing of stale-session suppression.
+    pub async fn enqueue_pending_sent_cleanup_for_test(
+        &self,
+        gen: u64,
+        db_path: String,
+        item_id: i64,
+        thread_id: String,
+    ) {
+        self.pending_sent_cleanup
+            .lock()
+            .await
+            .push((gen, db_path, item_id, thread_id));
     }
 
     /// Spawn headless WebSocket, VoIP `lp_control`, periodic message polling, and scheduler tasks
@@ -1073,8 +1213,6 @@ impl McpRuntime {
                 let mut tick = tokio::time::interval(Duration::from_secs(15));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await;
-                let mut baseline_gen: u64 = 0;
-                let mut baseline_uin = String::new();
                 loop {
                     tokio::select! {
                         _ = shut.changed() => break,
@@ -1084,21 +1222,18 @@ impl McpRuntime {
                     if ctx_peek.session.login.is_none() || ctx_peek.db_path.is_none() {
                         continue;
                     }
-                    let is_baseline = baseline_gen != ctx_peek.gen || baseline_uin != ctx_peek.uin;
-                    if let Ok((ctx, outcome)) = rt.poll_sync_once(is_baseline).await {
+                    if let Ok((ctx, outcome)) =
+                        rt.poll_sync_once_with_cancel_emit(false, true).await
+                    {
                         if rt.current_session_gen() != ctx.gen {
                             continue;
-                        }
-                        if outcome.fetched_remote {
-                            baseline_gen = ctx.gen;
-                            baseline_uin = ctx.uin.clone();
                         }
                         let allowed_added = outcome
                             .inserted
                             .iter()
                             .filter(|(tid, ..)| rt.config.is_thread_allowed(tid))
                             .count();
-                        if !is_baseline && !outcome.inserted.is_empty() {
+                        if !outcome.is_baseline && !outcome.inserted.is_empty() {
                             emit_live_messages(&rt, &ctx, outcome.inserted, true).await;
                         }
                         if allowed_added > 0 {
@@ -1133,35 +1268,7 @@ impl McpRuntime {
                         continue;
                     };
 
-                    let pending_cleanup = {
-                        let mut guard = rt.pending_sent_cleanup.lock().await;
-                        std::mem::take(&mut *guard)
-                    };
-                    if !pending_cleanup.is_empty() {
-                        let mut remaining = Vec::new();
-                        for (item_db, item_id, item_tid) in pending_cleanup {
-                            let db_ret = item_db.clone();
-                            let ok = tokio::task::spawn_blocking(move || {
-                                scheduler::mark_scheduled_sent(&db_ret, item_id).is_ok()
-                            })
-                            .await
-                            .unwrap_or(false);
-                            if ok {
-                                rt.events.publish(
-                                    "scheduled_updated",
-                                    Some(item_tid),
-                                    json!({ "id": item_id, "status": "sent" }),
-                                );
-                            } else {
-                                remaining.push((item_db, item_id, item_tid));
-                            }
-                        }
-                        if !remaining.is_empty() {
-                            let mut guard = rt.pending_sent_cleanup.lock().await;
-                            remaining.extend(std::mem::take(&mut *guard));
-                            *guard = remaining;
-                        }
-                    }
+                    rt.flush_pending_sent_cleanup().await;
                     let db_clean = db.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = scheduler::cleanup_delivered_pending_delete(&db_clean);
@@ -1189,7 +1296,7 @@ impl McpRuntime {
                         .await
                         .unwrap_or(0);
                         last_recovered_key = Some((ctx.gen, db.clone(), now_ts));
-                        if recovered > 0 {
+                        if recovered > 0 && rt.current_session_gen() == ctx.gen {
                             rt.events.publish(
                                 "scheduled_updated",
                                 None,
@@ -1268,11 +1375,13 @@ impl McpRuntime {
                                         );
                                     })
                                     .await;
-                                    rt.events.publish(
-                                        "scheduled_updated",
-                                        Some(item.thread_id.clone()),
-                                        json!({ "id": item.id, "status": "failed" }),
-                                    );
+                                    if rt.current_session_gen() == ctx.gen {
+                                        rt.events.publish(
+                                            "scheduled_updated",
+                                            Some(item.thread_id.clone()),
+                                            json!({ "id": item.id, "status": "failed" }),
+                                        );
+                                    }
                                 } else {
                                     let msg_id = resp
                                         .pointer("/data/msgId")
@@ -1282,16 +1391,18 @@ impl McpRuntime {
                                             _ => None,
                                         })
                                         .unwrap_or_default();
-                                    rt.events.publish(
-                                        "message_sent",
-                                        Some(item.thread_id.clone()),
-                                        json!({
-                                            "msg_id": msg_id,
-                                            "thread_id": item.thread_id,
-                                            "text": item.text,
-                                            "scheduled": true,
-                                        }),
-                                    );
+                                    if rt.current_session_gen() == ctx.gen {
+                                        rt.events.publish(
+                                            "message_sent",
+                                            Some(item.thread_id.clone()),
+                                            json!({
+                                                "msg_id": msg_id,
+                                                "thread_id": item.thread_id,
+                                                "text": item.text,
+                                                "scheduled": true,
+                                            }),
+                                        );
+                                    }
                                     let mark_ok = tokio::task::spawn_blocking(move || {
                                         if let Err(e) =
                                             scheduler::mark_scheduled_sent(&db_upd, item.id)
@@ -1309,26 +1420,31 @@ impl McpRuntime {
                                     .await
                                     .unwrap_or(false);
                                     if mark_ok {
-                                        rt.events.publish(
-                                            "scheduled_updated",
-                                            Some(item.thread_id.clone()),
-                                            json!({ "id": item.id, "status": "sent" }),
-                                        );
+                                        if rt.current_session_gen() == ctx.gen {
+                                            rt.events.publish(
+                                                "scheduled_updated",
+                                                Some(item.thread_id.clone()),
+                                                json!({ "id": item.id, "status": "sent" }),
+                                            );
+                                        }
                                     } else {
                                         rt.pending_sent_cleanup.lock().await.push((
+                                            ctx.gen,
                                             db.clone(),
                                             item.id,
                                             item.thread_id.clone(),
                                         ));
-                                        rt.events.publish(
-                                            "scheduled_updated",
-                                            Some(item.thread_id.clone()),
-                                            json!({
-                                                "id": item.id,
-                                                "status": "sent",
-                                                "reconcile_pending": true,
-                                            }),
-                                        );
+                                        if rt.current_session_gen() == ctx.gen {
+                                            rt.events.publish(
+                                                "scheduled_updated",
+                                                Some(item.thread_id.clone()),
+                                                json!({
+                                                    "id": item.id,
+                                                    "status": "sent",
+                                                    "reconcile_pending": true,
+                                                }),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1339,11 +1455,13 @@ impl McpRuntime {
                                         scheduler::mark_scheduled_failed(&db_upd, item.id, &err_s);
                                 })
                                 .await;
-                                rt.events.publish(
-                                    "scheduled_updated",
-                                    Some(item.thread_id.clone()),
-                                    json!({ "id": item.id, "status": "failed" }),
-                                );
+                                if rt.current_session_gen() == ctx.gen {
+                                    rt.events.publish(
+                                        "scheduled_updated",
+                                        Some(item.thread_id.clone()),
+                                        json!({ "id": item.id, "status": "failed" }),
+                                    );
+                                }
                             }
                         }
                     }

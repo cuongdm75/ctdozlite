@@ -21,7 +21,9 @@ use crate::media_resources;
 use crate::qr;
 use crate::scheduler;
 use crate::session::SessionStatus;
-use crate::store::{self, MessageStore, SearchFilter, StoredMessage, StoredThread};
+use crate::store::{
+    self, MessageStore, SearchFilter, StoredMessage, StoredThread, ThreadKeyResolution,
+};
 
 use super::config::{is_group_thread_alias, normalize_thread_key};
 use super::runtime::{
@@ -524,8 +526,9 @@ pub fn list_tool_definitions() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "snapshot", "stop", "status"], "description": "Điều khiển phiên ghi âm cuộc gọi" },
-                    "file_name": { "type": "string", "description": "Tên tệp WAV đầu ra khi snapshot/stop" },
+                    "action": { "type": "string", "enum": ["start", "snapshot", "stop", "status", "retry"], "description": "Điều khiển phiên ghi âm cuộc gọi (dùng 'retry' để lưu lại bản ghi lỗi sau khi kết thúc cuộc gọi)" },
+                    "call_id": { "type": "integer", "description": "Tùy chọn: call_id của bản ghi lỗi cần lưu lại khi action='retry'" },
+                    "file_name": { "type": "string", "description": "Tên tệp WAV đầu ra khi snapshot/stop/retry" },
                     "clear": { "type": "boolean", "description": "Khi action='snapshot', true để xóa bộ đệm sau khi xuất WAV" },
                     "include_base64": { "type": "boolean", "description": "true để trả về dữ liệu WAV dạng base64 (<= 4 MiB)" }
                 },
@@ -712,21 +715,52 @@ fn resolve_is_group_arg(args: &Value, key: &str, raw_tid: Option<&str>) -> bool 
         .unwrap_or_else(|| raw_tid.is_some_and(is_group_thread_alias))
 }
 
-async fn authorize_active_call(
+async fn check_bound_thread_typed(
     runtime: &Arc<McpRuntime>,
     tool: &str,
-) -> Result<Option<i64>, String> {
+    got: Option<&str>,
+    is_group: bool,
+) -> Result<(), String> {
+    let Some(want) = runtime.config.bound_thread.as_deref() else {
+        return Ok(());
+    };
+    let hint = if is_group_thread_alias(want) {
+        Some(true)
+    } else {
+        let (_, db_opt) = runtime.resolve_session_context().await;
+        match db_opt {
+            Some(db) => {
+                let want_owned = want.to_string();
+                tokio::task::spawn_blocking(move || {
+                    MessageStore::open(&db)
+                        .ok()
+                        .and_then(|st| st.get_thread_is_group(&want_owned).ok().flatten())
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            None => None,
+        }
+    };
+    runtime
+        .config
+        .check_thread_bound_typed_with_hint(tool, got, is_group, hint)
+}
+
+async fn authorize_active_call_with_meta(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+) -> Result<Option<(i64, Option<String>, bool)>, String> {
     if let Some(snap) = runtime.call_bridge.snapshot().await {
         let tid = if snap.thread_id.is_empty() {
-            snap.partner_id.as_str()
+            snap.partner_id.clone()
         } else {
-            snap.thread_id.as_str()
+            snap.thread_id.clone()
         };
-        runtime
-            .config
-            .check_thread_bound_typed(tool, Some(tid), snap.is_group)?;
-        runtime.config.check_thread_allowed(tid)?;
-        return Ok(Some(snap.call_id));
+        check_bound_thread_typed(runtime, tool, Some(&tid), snap.is_group).await?;
+        runtime.config.check_thread_allowed(&tid)?;
+        return Ok(Some((snap.call_id, Some(tid), snap.is_group)));
     }
     let cs_snap = runtime
         .call_state
@@ -734,12 +768,36 @@ async fn authorize_active_call(
         .map(|cs| (cs.call_id, cs.partner_id.clone(), cs.is_group))
         .unwrap_or((None, None, false));
     if let Some(ref pid) = cs_snap.1 {
-        runtime
-            .config
-            .check_thread_bound_typed(tool, Some(pid), cs_snap.2)?;
+        check_bound_thread_typed(runtime, tool, Some(pid), cs_snap.2).await?;
         runtime.config.check_thread_allowed(pid)?;
     }
-    Ok(cs_snap.0)
+    Ok(cs_snap.0.map(|cid| (cid, cs_snap.1, cs_snap.2)))
+}
+
+async fn authorize_active_call(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+) -> Result<Option<i64>, String> {
+    Ok(authorize_active_call_with_meta(runtime, tool)
+        .await?
+        .map(|(cid, _, _)| cid))
+}
+
+async fn is_recording_meta_authorized(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+    thread_id: Option<&str>,
+    is_group: bool,
+) -> bool {
+    let restricted =
+        runtime.config.bound_thread.is_some() || runtime.config.allowed_threads.is_some();
+    let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return !restricted;
+    };
+    check_bound_thread_typed(runtime, tool, Some(tid), is_group)
+        .await
+        .is_ok()
+        && runtime.config.check_thread_allowed(tid).is_ok()
 }
 
 async fn persist_outgoing_message(
@@ -1300,11 +1358,14 @@ async fn exec_thread_contact_tool(
             ToolResult::ok_json(json!({ "groups": groups, "count": groups.len() }))
         }
         "zalo_get_group_info" => {
-            if let Err(e) = runtime.config.check_thread_bound_typed(
+            if let Err(e) = check_bound_thread_typed(
+                runtime,
                 "zalo_get_group_info",
                 str_arg(args, "group_id"),
                 true,
-            ) {
+            )
+            .await
+            {
                 return ToolResult::err(e);
             }
             let Some(gid) = str_arg(args, "group_id") else {
@@ -1352,11 +1413,14 @@ async fn exec_thread_contact_tool(
             }
         }
         "zalo_get_user_status" => {
-            if let Err(e) = runtime.config.check_thread_bound_typed(
+            if let Err(e) = check_bound_thread_typed(
+                runtime,
                 "zalo_get_user_status",
                 str_arg(args, "user_id"),
                 false,
-            ) {
+            )
+            .await
+            {
                 return ToolResult::err(e);
             }
             let Some(uid) = str_arg(args, "user_id") else {
@@ -1382,11 +1446,14 @@ async fn exec_thread_contact_tool(
             if let Err(e) = runtime.config.check_write_allowed("zalo_manage_friend") {
                 return ToolResult::err(e);
             }
-            if let Err(e) = runtime.config.check_thread_bound_typed(
+            if let Err(e) = check_bound_thread_typed(
+                runtime,
                 "zalo_manage_friend",
                 str_arg(args, "user_id"),
                 false,
-            ) {
+            )
+            .await
+            {
                 return ToolResult::err(e);
             }
             let Some(action) = str_arg(args, "action") else {
@@ -1429,9 +1496,7 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
             let raw_tid = str_arg(args, "thread_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_tid);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_get_messages", raw_tid, is_group)
+                check_bound_thread_typed(runtime, "zalo_get_messages", raw_tid, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -1460,14 +1525,33 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                     .is_some_and(|l| !l.send2me_id.is_empty() && l.send2me_id == tid);
                 let mut threads_to_persist: Vec<Thread> = Vec::new();
                 if is_group || is_cloud {
+                    let storage_tid = if is_group {
+                        if let Some(ref db) = ctx.db_path {
+                            let db_key = db.clone();
+                            let tid_key = tid.to_string();
+                            tokio::task::spawn_blocking(move || {
+                                MessageStore::open(&db_key)
+                                    .and_then(|st| st.canonical_storage_thread_id(&tid_key, true))
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_else(|| format!("group_{}", normalize_thread_key(tid)))
+                        } else {
+                            format!("group_{}", normalize_thread_key(tid))
+                        }
+                    } else {
+                        tid.to_string()
+                    };
                     let mut thread = Thread {
-                        id: tid.to_string(),
+                        id: storage_tid,
                         name: tid.to_string(),
                         is_group,
                         ..Default::default()
                     };
                     let mut any_ok = false;
                     let mut last_err = String::new();
+                    let mut fallback_err: Option<String> = None;
                     match chat::get_cloud_messages(
                         &ctx.session,
                         tid,
@@ -1492,11 +1576,18 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                                 chat::merge_group_history(&mut thread, &resp);
                             }
                             Err(e) => {
+                                let err_s = e.to_string();
                                 if last_err.is_empty() {
-                                    last_err = e.to_string();
+                                    last_err = err_s.clone();
                                 }
+                                fallback_err = Some(err_s);
                             }
                         }
+                    }
+                    if let Some(fb_err) = fallback_err {
+                        return ToolResult::err(format!(
+                            "Không thể đồng bộ lịch sử nhóm từ máy chủ: {fb_err}"
+                        ));
                     }
                     if !any_ok {
                         return ToolResult::err(format!(
@@ -1556,10 +1647,14 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
             let tid_owned = tid.to_string();
             let res = tokio::task::spawn_blocking(move || {
                 let store = MessageStore::open(&db)?;
-                let lookup_tid = store
-                    .resolve_thread_id_by_key(&tid_owned, Some(is_group))?
-                    .unwrap_or(tid_owned);
-                store.messages_for_window(&lookup_tid, before_ts, after_ts, limit)
+                match store.resolve_thread_id_typed(&tid_owned, Some(is_group))? {
+                    ThreadKeyResolution::Matched(lookup_tid) => {
+                        store.messages_for_window(&lookup_tid, before_ts, after_ts, limit)
+                    }
+                    ThreadKeyResolution::TypeMismatch { .. } | ThreadKeyResolution::NotFound => {
+                        Ok(Vec::new())
+                    }
+                }
             })
             .await;
 
@@ -1597,9 +1692,7 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
             let is_group = resolve_is_group_arg(args, "is_group", raw_tid);
             if runtime.config.bound_thread.is_some() {
                 if let Err(e) =
-                    runtime
-                        .config
-                        .check_thread_bound_typed("zalo_sync_messages", raw_tid, is_group)
+                    check_bound_thread_typed(runtime, "zalo_sync_messages", raw_tid, is_group).await
                 {
                     return ToolResult::err(e);
                 }
@@ -1723,9 +1816,7 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
             let raw_tid = str_arg(args, "thread_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_tid);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_manage_thread", raw_tid, is_group)
+                check_bound_thread_typed(runtime, "zalo_manage_thread", raw_tid, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -1769,10 +1860,13 @@ async fn exec_read_events_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Val
                             let tid_owned = tid.to_string();
                             let db_res = tokio::task::spawn_blocking(move || {
                                 let mut store = MessageStore::open(&db)?;
-                                let delete_key = store
-                                    .resolve_thread_id_by_key(&tid_owned, Some(is_group))?
-                                    .unwrap_or(tid_owned);
-                                store.delete_thread(&delete_key)
+                                match store.resolve_thread_id_typed(&tid_owned, Some(is_group))? {
+                                    ThreadKeyResolution::Matched(delete_key) => {
+                                        store.delete_thread(&delete_key)
+                                    }
+                                    ThreadKeyResolution::TypeMismatch { .. }
+                                    | ThreadKeyResolution::NotFound => Ok(()),
+                                }
                             })
                             .await;
                             match db_res {
@@ -1819,9 +1913,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let raw_to = str_arg(args, "to_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_to);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_send_message", raw_to, is_group)
+                check_bound_thread_typed(runtime, "zalo_send_message", raw_to, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -1865,11 +1957,14 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                 };
                 let q_is_group =
                     q_is_group_opt.unwrap_or_else(|| is_group_thread_alias(&quoted_sm.thread_id));
-                if let Err(e) = runtime.config.check_thread_bound_typed(
+                if let Err(e) = check_bound_thread_typed(
+                    runtime,
                     "zalo_send_message",
                     Some(&quoted_sm.thread_id),
                     q_is_group,
-                ) {
+                )
+                .await
+                {
                     return ToolResult::err(e);
                 }
                 if let Err(e) = runtime.config.check_thread_allowed(&quoted_sm.thread_id) {
@@ -1956,11 +2051,14 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             }
             let raw_target = str_arg(args, "target_id");
             let target_is_group = resolve_is_group_arg(args, "target_is_group", raw_target);
-            if let Err(e) = runtime.config.check_thread_bound_typed(
+            if let Err(e) = check_bound_thread_typed(
+                runtime,
                 "zalo_forward_message",
                 raw_target,
                 target_is_group,
-            ) {
+            )
+            .await
+            {
                 return ToolResult::err(e);
             }
             let Some(msg_id) = str_arg(args, "msg_id") else {
@@ -1991,11 +2089,14 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             };
             let src_is_group =
                 src_is_group_opt.unwrap_or_else(|| is_group_thread_alias(&sm.thread_id));
-            if let Err(e) = runtime.config.check_thread_bound_typed(
+            if let Err(e) = check_bound_thread_typed(
+                runtime,
                 "zalo_forward_message",
                 Some(&sm.thread_id),
                 src_is_group,
-            ) {
+            )
+            .await
+            {
                 return ToolResult::err(e);
             }
             if let Err(e) = runtime.config.check_thread_allowed(&sm.thread_id) {
@@ -2032,9 +2133,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let raw_tid = str_arg(args, "thread_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_tid);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_react_message", raw_tid, is_group)
+                check_bound_thread_typed(runtime, "zalo_react_message", raw_tid, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -2090,9 +2189,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let raw_tid = str_arg(args, "thread_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_tid);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_recall_message", raw_tid, is_group)
+                check_bound_thread_typed(runtime, "zalo_recall_message", raw_tid, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -2158,9 +2255,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let raw_tid = str_arg(args, "thread_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_tid);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_delete_message", raw_tid, is_group)
+                check_bound_thread_typed(runtime, "zalo_delete_message", raw_tid, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -2200,11 +2295,14 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             if let Some((ref sm, sm_is_group_opt)) = loaded_opt {
                 let sm_is_group =
                     sm_is_group_opt.unwrap_or_else(|| is_group_thread_alias(&sm.thread_id));
-                if let Err(e) = runtime.config.check_thread_bound_typed(
+                if let Err(e) = check_bound_thread_typed(
+                    runtime,
                     "zalo_delete_message",
                     Some(&sm.thread_id),
                     sm_is_group,
-                ) {
+                )
+                .await
+                {
                     return ToolResult::err(e);
                 }
                 if sm_is_group_opt.is_some_and(|actual| actual != is_group)
@@ -2239,11 +2337,16 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
                 let sm_tid_opt = sm_opt.as_ref().map(|sm| sm.thread_id.clone());
                 let del_res = tokio::task::spawn_blocking(move || {
                     let mut store = MessageStore::open(&db_del)?;
-                    let canonical_tid = store
-                        .resolve_thread_id_by_key(&tid_owned, Some(is_group))?
-                        .or(sm_tid_opt)
-                        .unwrap_or(tid_owned);
-                    store.delete_message_exact(&canonical_tid, &mid_owned)
+                    match store.resolve_thread_id_typed(&tid_owned, Some(is_group))? {
+                        ThreadKeyResolution::Matched(canonical_tid) => {
+                            store.delete_message_exact(&canonical_tid, &mid_owned)
+                        }
+                        ThreadKeyResolution::TypeMismatch { .. } => Ok(0),
+                        ThreadKeyResolution::NotFound => match sm_tid_opt {
+                            Some(sm_tid) => store.delete_message_exact(&sm_tid, &mid_owned),
+                            None => Ok(0),
+                        },
+                    }
                 })
                 .await;
                 match del_res {
@@ -2306,9 +2409,7 @@ async fn exec_message_send_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Va
             let raw_to = str_arg(args, "to_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_to);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_send_sticker", raw_to, is_group)
+                check_bound_thread_typed(runtime, "zalo_send_sticker", raw_to, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -2376,9 +2477,7 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
             let raw_to = str_arg(args, "to_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_to);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_send_file", raw_to, is_group)
+                check_bound_thread_typed(runtime, "zalo_send_file", raw_to, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -2568,11 +2667,14 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 };
                 let sm_is_group =
                     sm_is_group_opt.unwrap_or_else(|| is_group_thread_alias(&sm.thread_id));
-                if let Err(e) = runtime.config.check_thread_bound_typed(
+                if let Err(e) = check_bound_thread_typed(
+                    runtime,
                     "zalo_download_file",
                     Some(&sm.thread_id),
                     sm_is_group,
-                ) {
+                )
+                .await
+                {
                     return ToolResult::err(e);
                 }
                 if let Err(e) = runtime.config.check_thread_allowed(&sm.thread_id) {
@@ -2619,24 +2721,41 @@ async fn exec_file_media_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                 suggested_name.as_deref().unwrap_or(""),
                 &url,
             );
-            let client = { runtime.session.lock().await.http.clone() };
-            let resp = match client
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(60))
-                .send()
+            let hook = runtime.download_hook.read().ok().and_then(|g| g.clone());
+            let bytes = if let Some(h) = hook {
+                match h(url.to_string()).await {
+                    Ok(b) => {
+                        if b.len() > runtime.config.max_download_bytes as usize {
+                            return ToolResult::err(format!(
+                                "Tải tệp thất bại: kích thước {} bytes vượt quá giới hạn {} bytes",
+                                b.len(),
+                                runtime.config.max_download_bytes
+                            ));
+                        }
+                        b
+                    }
+                    Err(e) => return ToolResult::err(format!("Tải tệp thất bại: {e}")),
+                }
+            } else {
+                let client = { runtime.session.lock().await.http.clone() };
+                let resp = match client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(60))
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return ToolResult::err(format!("Không thể tải tệp: {e}")),
+                };
+                match media_resources::read_bounded_response(
+                    resp,
+                    runtime.config.max_download_bytes as usize,
+                )
                 .await
-            {
-                Ok(r) => r,
-                Err(e) => return ToolResult::err(format!("Không thể tải tệp: {e}")),
-            };
-            let bytes = match media_resources::read_bounded_response(
-                resp,
-                runtime.config.max_download_bytes as usize,
-            )
-            .await
-            {
-                Ok(b) => b,
-                Err(e) => return ToolResult::err(format!("Tải tệp thất bại: {e}")),
+                {
+                    Ok(b) => b,
+                    Err(e) => return ToolResult::err(format!("Tải tệp thất bại: {e}")),
+                }
             };
 
             let cfg = Arc::clone(&runtime.config);
@@ -2753,9 +2872,7 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             let raw_partner = str_arg(args, "partner_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_partner);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_call_start", raw_partner, is_group)
+                check_bound_thread_typed(runtime, "zalo_call_start", raw_partner, is_group).await
             {
                 return ToolResult::err(e);
             }
@@ -2776,17 +2893,23 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             if runtime.call_bridge.snapshot().await.is_some() {
                 return ToolResult::err("Đã có cuộc gọi khác đang hoạt động");
             }
+            let dial_id = runtime.call_bridge.reserve_dial_id();
             {
                 let mut cs = match runtime.call_state.write() {
                     Ok(g) => g,
-                    Err(_) => return ToolResult::err("Lỗi đồng bộ trạng thái cuộc gọi"),
+                    Err(_) => {
+                        runtime.call_bridge.release_reserved_dial_id(dial_id);
+                        return ToolResult::err("Lỗi đồng bộ trạng thái cuộc gọi");
+                    }
                 };
                 if cs.state != "free" || cs.call_id.is_some() || cs.pending_dial_id.is_some() {
+                    drop(cs);
+                    runtime.call_bridge.release_reserved_dial_id(dial_id);
                     return ToolResult::err("Đã có cuộc gọi hoặc yêu cầu quay số đang xử lý");
                 }
                 cs.state = "calling".into();
                 cs.call_id = None;
-                cs.pending_dial_id = None;
+                cs.pending_dial_id = Some(dial_id);
                 cs.partner_id = Some(partner_id.to_string());
                 cs.partner_name = Some(partner_name.to_string());
                 cs.is_video = is_video;
@@ -2802,18 +2925,27 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             }
             let dial_id = match runtime
                 .call_bridge
-                .make_call_with_ack(partner_id, partner_name, None, is_video, is_group)
+                .make_call_with_reserved_id(
+                    dial_id,
+                    partner_id,
+                    partner_name,
+                    None,
+                    is_video,
+                    is_group,
+                )
                 .await
             {
                 Ok(id) => id,
-                Err(e) => {
+                Err(crate::call::MakeCallAckError::Rejected(msg)) => {
+                    runtime.call_bridge.release_reserved_dial_id(dial_id);
                     if let Ok(mut cs) = runtime.call_state.write() {
                         if cs.state == "calling"
                             && cs.call_id.is_none()
-                            && cs.pending_dial_id.is_none()
+                            && cs.pending_dial_id == Some(dial_id)
                             && cs.partner_id.as_deref() == Some(partner_id)
                         {
                             cs.state = "free".into();
+                            cs.pending_dial_id = None;
                             cs.partner_id = None;
                             cs.partner_name = None;
                             cs.is_video = false;
@@ -2822,13 +2954,40 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                             cs.started_at_ms = None;
                         }
                     }
-                    return ToolResult::err(e);
+                    return ToolResult::err(msg);
+                }
+                Err(crate::call::MakeCallAckError::TimedOut(msg)) => {
+                    let cancelled = runtime
+                        .call_bridge
+                        .cancel_dial_ack(dial_id)
+                        .await
+                        .unwrap_or(false);
+                    if cancelled {
+                        runtime.call_bridge.release_reserved_dial_id(dial_id);
+                        if let Ok(mut cs) = runtime.call_state.write() {
+                            if cs.state == "calling"
+                                && cs.call_id.is_none()
+                                && cs.pending_dial_id == Some(dial_id)
+                                && cs.partner_id.as_deref() == Some(partner_id)
+                            {
+                                cs.state = "free".into();
+                                cs.pending_dial_id = None;
+                                cs.partner_id = None;
+                                cs.partner_name = None;
+                                cs.is_video = false;
+                                cs.is_group = false;
+                                cs.cam_on = false;
+                                cs.started_at_ms = None;
+                            }
+                        }
+                    }
+                    return ToolResult::err(msg);
                 }
             };
             if let Ok(mut cs) = runtime.call_state.write() {
                 if cs.state == "calling"
                     && cs.call_id.is_none()
-                    && cs.pending_dial_id.is_none()
+                    && cs.pending_dial_id == Some(dial_id)
                     && cs.partner_id.as_deref() == Some(partner_id)
                 {
                     cs.pending_dial_id = Some(dial_id);
@@ -2954,20 +3113,65 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
         "zalo_call_status" => {
             let live = runtime.call_bridge.snapshot().await;
             let (state, live, frame_keys) = runtime.filtered_call_view(live);
-            let (rec_active, rec_ms) = media::call_audio_recording_status();
+            let active_cid = live.as_ref().map(|s| s.call_id).or(state.call_id);
+            let (rec_active, rec_ms) = media::call_audio_recording_status_for_call(active_cid);
+            let export_summary = media::failed_rx_export_summary();
+            let mut failed_exports = Vec::new();
+            for item in &export_summary.retained {
+                if is_recording_meta_authorized(
+                    runtime,
+                    "zalo_call_status",
+                    item.thread_id.as_deref(),
+                    item.is_group,
+                )
+                .await
+                {
+                    failed_exports.push(json!({
+                        "call_id": item.call_id,
+                        "thread_id": item.thread_id,
+                        "is_group": item.is_group,
+                        "duration_ms": item.duration_ms,
+                    }));
+                }
+            }
+            let mut evicted_failed_exports = Vec::new();
+            for item in &export_summary.evicted {
+                if is_recording_meta_authorized(
+                    runtime,
+                    "zalo_call_status",
+                    item.thread_id.as_deref(),
+                    item.is_group,
+                )
+                .await
+                {
+                    evicted_failed_exports.push(json!({
+                        "call_id": item.call_id,
+                        "thread_id": item.thread_id,
+                        "is_group": item.is_group,
+                    }));
+                }
+            }
+            let restricted =
+                runtime.config.bound_thread.is_some() || runtime.config.allowed_threads.is_some();
+            let mut audio_json = json!({
+                "mic_level_permille": media::mic_level_permille(),
+                "mic_gain_percent": media::mic_gain_percent(),
+                "is_remote_speaking": media::is_remote_speaking(),
+                "tx_queue_ms": media::call_audio_queue_ms(),
+                "rx_recording": rec_active,
+                "rx_recorded_ms": rec_ms,
+                "virtual_audio_only": media::is_virtual_audio_only(),
+                "failed_exports": failed_exports,
+                "evicted_failed_exports": evicted_failed_exports,
+            });
+            if !restricted {
+                audio_json["global_failed_exports_ms"] = json!(export_summary.total_retained_ms);
+            }
             ToolResult::ok_json(json!({
                 "ok": true,
                 "call_state": state,
                 "active_call": live,
-                "audio": {
-                    "mic_level_permille": media::mic_level_permille(),
-                    "mic_gain_percent": media::mic_gain_percent(),
-                    "is_remote_speaking": media::is_remote_speaking(),
-                    "tx_queue_ms": media::call_audio_queue_ms(),
-                    "rx_recording": rec_active,
-                    "rx_recorded_ms": rec_ms,
-                    "virtual_audio_only": media::is_virtual_audio_only(),
-                },
+                "audio": audio_json,
                 "video": {
                     "ffmpeg_available": media::is_ffmpeg_available(),
                     "virtual_video_source": media::virtual_video_source(),
@@ -3024,32 +3228,23 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                 }
             }
             let (is_on_mic, is_on_cam) = if let Some(cid) = toggle_cid {
-                let (next_mic, next_cam) = match runtime.call_state.read() {
-                    Ok(cs) => (
-                        args.get("is_on_mic")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(cs.mic_on),
-                        args.get("is_on_cam")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(cs.cam_on),
-                    ),
-                    Err(_) => return ToolResult::err("Lỗi đồng bộ trạng thái media"),
-                };
+                let req_mic = args.get("is_on_mic").and_then(Value::as_bool);
+                let req_cam = args.get("is_on_cam").and_then(Value::as_bool);
                 match runtime
                     .call_bridge
-                    .set_media_state_for_ack(Some(cid), next_mic, next_cam)
+                    .set_media_state_for_ack(Some(cid), req_mic, req_cam)
                     .await
                 {
-                    Ok(true) => {
+                    Ok(Some((eff_mic, eff_cam))) => {
                         if let Ok(mut cs) = runtime.call_state.write() {
                             if cs.state != "free" && cs.call_id.is_none_or(|cur| cur == cid) {
-                                cs.mic_on = next_mic;
-                                cs.cam_on = next_cam;
+                                cs.mic_on = eff_mic;
+                                cs.cam_on = eff_cam;
                             }
                         }
-                        (next_mic, next_cam)
+                        (eff_mic, eff_cam)
                     }
-                    Ok(false) => {
+                    Ok(None) => {
                         return ToolResult::err(format!(
                             "Cuộc gọi call_id={cid} không còn khớp cuộc gọi đang hoạt động"
                         ));
@@ -3193,30 +3388,68 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
             }
         }
         "zalo_call_record_audio" => {
-            let expected_cid = match authorize_active_call(runtime, "zalo_call_record_audio").await
-            {
-                Ok(cid_opt) => cid_opt,
-                Err(e) => return ToolResult::err(e),
-            };
-            if expected_cid.is_none()
-                && (runtime.config.bound_thread.is_some()
-                    || runtime.config.allowed_threads.is_some())
-            {
-                return ToolResult::err(
-                    "Không có cuộc gọi được phép đang hoạt động để ghi âm trong phạm vi hiện tại",
-                );
-            }
             let Some(action) = str_arg(args, "action") else {
                 return ToolResult::err("Thiếu tham số bắt buộc: action");
             };
             match action {
                 "status" => {
-                    let (active, ms) = media::call_audio_recording_status();
-                    ToolResult::ok_json(json!({
+                    let active_cid =
+                        match authorize_active_call_with_meta(runtime, "zalo_call_record_audio")
+                            .await
+                        {
+                            Ok(meta) => meta.map(|(cid, _, _)| cid),
+                            Err(e) => return ToolResult::err(e),
+                        };
+                    let (active, ms) = media::call_audio_recording_status_for_call(active_cid);
+                    let export_summary = media::failed_rx_export_summary();
+                    let mut failed_exports = Vec::new();
+                    for item in &export_summary.retained {
+                        if is_recording_meta_authorized(
+                            runtime,
+                            "zalo_call_record_audio",
+                            item.thread_id.as_deref(),
+                            item.is_group,
+                        )
+                        .await
+                        {
+                            failed_exports.push(json!({
+                                "call_id": item.call_id,
+                                "thread_id": item.thread_id,
+                                "is_group": item.is_group,
+                                "duration_ms": item.duration_ms,
+                            }));
+                        }
+                    }
+                    let mut evicted_failed_exports = Vec::new();
+                    for item in &export_summary.evicted {
+                        if is_recording_meta_authorized(
+                            runtime,
+                            "zalo_call_record_audio",
+                            item.thread_id.as_deref(),
+                            item.is_group,
+                        )
+                        .await
+                        {
+                            evicted_failed_exports.push(json!({
+                                "call_id": item.call_id,
+                                "thread_id": item.thread_id,
+                                "is_group": item.is_group,
+                            }));
+                        }
+                    }
+                    let restricted = runtime.config.bound_thread.is_some()
+                        || runtime.config.allowed_threads.is_some();
+                    let mut resp = json!({
                         "ok": true,
                         "recording": active,
                         "duration_ms": ms,
-                    }))
+                        "failed_exports": failed_exports,
+                        "evicted_failed_exports": evicted_failed_exports,
+                    });
+                    if !restricted {
+                        resp["global_failed_exports_ms"] = json!(export_summary.total_retained_ms);
+                    }
+                    ToolResult::ok_json(resp)
                 }
                 "start" => {
                     if let Err(e) = runtime
@@ -3225,9 +3458,24 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                     {
                         return ToolResult::err(e);
                     }
-                    media::start_call_audio_recording();
+                    let (cid, tid, is_group) =
+                        match authorize_active_call_with_meta(runtime, "zalo_call_record_audio")
+                            .await
+                        {
+                            Ok(Some(meta)) => meta,
+                            Ok(None) => {
+                                return ToolResult::err(
+                                    "Không có cuộc gọi được phép đang hoạt động để ghi âm",
+                                );
+                            }
+                            Err(e) => return ToolResult::err(e),
+                        };
+                    if let Err(e) = media::start_call_audio_recording_for_call(cid, tid, is_group) {
+                        return ToolResult::err(e.to_string());
+                    }
                     ToolResult::ok_json(json!({
                         "ok": true,
+                        "call_id": cid,
                         "recording": true,
                         "duration_ms": 0,
                     }))
@@ -3239,6 +3487,25 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                     {
                         return ToolResult::err(e);
                     }
+                    let meta =
+                        match authorize_active_call_with_meta(runtime, "zalo_call_record_audio")
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(e) => return ToolResult::err(e),
+                        };
+                    if meta.is_none()
+                        && (runtime.config.bound_thread.is_some()
+                            || runtime.config.allowed_threads.is_some())
+                    {
+                        return ToolResult::err(
+                            "Không có cuộc gọi được phép đang hoạt động để ghi âm trong phạm vi hiện tại",
+                        );
+                    }
+                    let (expected_cid, tid, is_group) = match meta {
+                        Some((cid, tid, is_group)) => (Some(cid), tid, is_group),
+                        None => (None, None, false),
+                    };
                     let default_name = format!("call_recording_{}.wav", login::unix_now());
                     let fname = str_arg(args, "file_name")
                         .unwrap_or(&default_name)
@@ -3251,12 +3518,158 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                     let res = tokio::task::spawn_blocking(
                         move || -> Result<(media::RecordedAudioInfo, Option<String>), String> {
                             let (dest, mut file) = cfg.create_unique_download_file(&fname)?;
-                            let info = match media::write_call_audio_recording_to_file_for_call(
-                                expected_cid,
-                                &mut file,
-                                &dest,
-                                clear,
-                                is_stop,
+                            let info =
+                                match media::write_call_audio_recording_to_file_for_call_with_meta(
+                                    expected_cid,
+                                    tid,
+                                    is_group,
+                                    &mut file,
+                                    &dest,
+                                    clear,
+                                    is_stop,
+                                ) {
+                                    Ok(info) => info,
+                                    Err(e) => {
+                                        drop(file);
+                                        let _ = std::fs::remove_file(&dest);
+                                        return Err(e.to_string());
+                                    }
+                                };
+                            let b64 = if include_b64 && info.bytes <= 4 * 1024 * 1024 {
+                                std::fs::read(&dest).ok().map(|b| B64.encode(b))
+                            } else {
+                                None
+                            };
+                            Ok((info, b64))
+                        },
+                    )
+                    .await;
+
+                    match res {
+                        Ok(Ok((info, b64_opt))) => {
+                            let mut payload = json!({
+                                "ok": true,
+                                "action": action,
+                                "recording": !is_stop && media::call_audio_recording_status_for_call(expected_cid).0,
+                                "file": info,
+                            });
+                            if let Some(b64) = b64_opt {
+                                payload["audio_base64"] = json!(b64);
+                            }
+                            ToolResult::ok_json(payload)
+                        }
+                        Ok(Err(e)) => ToolResult::err(e),
+                        Err(e) => ToolResult::err(format!("Lỗi lưu tệp ghi âm: {e}")),
+                    }
+                }
+                "retry" => {
+                    if let Err(e) = runtime
+                        .config
+                        .check_write_allowed("zalo_call_record_audio:retry")
+                    {
+                        return ToolResult::err(e);
+                    }
+                    let req_cid = i64_arg(args, "call_id");
+                    let target_cid = if let Some(cid) = req_cid {
+                        match media::lookup_failed_rx_export(Some(cid)) {
+                            media::FailedExportLookup::Found(entry) => {
+                                if !is_recording_meta_authorized(
+                                    runtime,
+                                    "zalo_call_record_audio:retry",
+                                    entry.thread_id.as_deref(),
+                                    entry.is_group,
+                                )
+                                .await
+                                {
+                                    return ToolResult::err(
+                                        "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép",
+                                    );
+                                }
+                                entry.call_id
+                            }
+                            media::FailedExportLookup::Evicted(ev) => {
+                                if !is_recording_meta_authorized(
+                                    runtime,
+                                    "zalo_call_record_audio:retry",
+                                    ev.thread_id.as_deref(),
+                                    ev.is_group,
+                                )
+                                .await
+                                {
+                                    return ToolResult::err(
+                                        "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép",
+                                    );
+                                }
+                                return ToolResult::err(
+                                    "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm",
+                                );
+                            }
+                            media::FailedExportLookup::NotFound => {
+                                return ToolResult::err(format!(
+                                    "Không tìm thấy bản ghi âm lỗi nào cho call_id={cid}"
+                                ));
+                            }
+                        }
+                    } else {
+                        let summary = media::failed_rx_export_summary();
+                        let mut authorized = None;
+                        for entry in &summary.retained {
+                            if is_recording_meta_authorized(
+                                runtime,
+                                "zalo_call_record_audio:retry",
+                                entry.thread_id.as_deref(),
+                                entry.is_group,
+                            )
+                            .await
+                            {
+                                authorized = Some(entry.call_id);
+                                break;
+                            }
+                        }
+                        if let Some(found_cid) = authorized {
+                            found_cid
+                        } else {
+                            let mut has_authorized_evicted = false;
+                            for ev in summary.evicted.iter().rev() {
+                                if is_recording_meta_authorized(
+                                    runtime,
+                                    "zalo_call_record_audio:retry",
+                                    ev.thread_id.as_deref(),
+                                    ev.is_group,
+                                )
+                                .await
+                                {
+                                    has_authorized_evicted = true;
+                                    break;
+                                }
+                            }
+                            if has_authorized_evicted {
+                                return ToolResult::err(
+                                    "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm",
+                                );
+                            }
+                            return ToolResult::err(
+                                "Không tìm thấy bản ghi âm lỗi nào cần thử lại",
+                            );
+                        }
+                    };
+                    let default_name = match target_cid {
+                        Some(cid) => {
+                            format!("call_recording_{cid}_{}.wav", login::unix_now())
+                        }
+                        None => format!("call_recording_retry_{}.wav", login::unix_now()),
+                    };
+                    let fname = str_arg(args, "file_name")
+                        .unwrap_or(&default_name)
+                        .to_string();
+                    let include_b64 = bool_arg(args, "include_base64", false);
+                    let cfg = Arc::clone(&runtime.config);
+
+                    let res = tokio::task::spawn_blocking(
+                        move || -> Result<(media::RecordedAudioInfo, Option<String>), String> {
+                            let (dest, mut file) = cfg.create_unique_download_file(&fname)?;
+                            let info = match media::retry_failed_call_audio_export_to_file(
+                                target_cid, &mut file, &dest,
                             ) {
                                 Ok(info) => info,
                                 Err(e) => {
@@ -3279,8 +3692,9 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                         Ok(Ok((info, b64_opt))) => {
                             let mut payload = json!({
                                 "ok": true,
-                                "action": action,
-                                "recording": !is_stop && media::call_audio_recording_status().0,
+                                "action": "retry",
+                                "call_id": target_cid,
+                                "recording": media::call_audio_recording_status_for_call(target_cid).0,
                                 "file": info,
                             });
                             if let Some(b64) = b64_opt {
@@ -3289,7 +3703,7 @@ async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> 
                             ToolResult::ok_json(payload)
                         }
                         Ok(Err(e)) => ToolResult::err(e),
-                        Err(e) => ToolResult::err(format!("Lỗi lưu tệp ghi âm: {e}")),
+                        Err(e) => ToolResult::err(format!("Lỗi xuất lại tệp ghi âm: {e}")),
                     }
                 }
                 other => ToolResult::err(format!("Hành động ghi âm không hỗ trợ: {other}")),
@@ -3410,9 +3824,7 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
             let raw_to = str_arg(args, "to_id");
             let is_group = resolve_is_group_arg(args, "is_group", raw_to);
             if let Err(e) =
-                runtime
-                    .config
-                    .check_thread_bound_typed("zalo_schedule_message", raw_to, is_group)
+                check_bound_thread_typed(runtime, "zalo_schedule_message", raw_to, is_group).await
             {
                 return ToolResult::err(e);
             }

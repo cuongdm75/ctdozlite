@@ -30,6 +30,8 @@ pub struct McpConfig {
     pub enable_background_sync: bool,
     /// When `true`, rejects multi-request stateful flows such as two-step QR login.
     pub single_request: bool,
+    /// When `true`, falls back to the empty-account database while no UIN is logged in yet.
+    pub allow_empty_account_db_fallback: bool,
 }
 
 impl Default for McpConfig {
@@ -45,6 +47,7 @@ impl Default for McpConfig {
             api_token: None,
             enable_background_sync: false,
             single_request: false,
+            allow_empty_account_db_fallback: false,
         }
     }
 }
@@ -294,20 +297,42 @@ impl McpConfig {
         got: Option<&str>,
         is_group: bool,
     ) -> Result<(), String> {
+        self.check_thread_bound_typed_with_hint(tool, got, is_group, None)
+    }
+
+    /// Type-aware variant of [`Self::check_thread_bound`] using an optional stored
+    /// `bound_is_group_hint` so bare group IDs resolve to the group conversation while still
+    /// rejecting direct calls to the same numeric ID.
+    ///
+    /// # Errors
+    /// Returns a `wrong_thread:` error when the thread key or direct/group conversation type
+    /// conflicts with `bound_thread`.
+    pub fn check_thread_bound_typed_with_hint(
+        &self,
+        tool: &str,
+        got: Option<&str>,
+        is_group: bool,
+        bound_is_group_hint: Option<bool>,
+    ) -> Result<(), String> {
         self.check_thread_bound(tool, got)?;
         if let (Some(want), Some(got_tid)) = (
             &self.bound_thread,
             got.map(str::trim).filter(|s| !s.is_empty()),
         ) {
-            let want_is_group = is_group_thread_alias(want);
+            let want_is_group = is_group_thread_alias(want) || bound_is_group_hint == Some(true);
             if want_is_group && !is_group {
                 return Err(format!(
                     "wrong_thread: tool '{tool}' locked to group thread '{want}' (is_group=true required)"
                 ));
             }
             if !want_is_group && (is_group || is_group_thread_alias(got_tid)) {
+                if bound_is_group_hint == Some(false) {
+                    return Err(format!(
+                        "wrong_thread: tool '{tool}' locked to direct thread '{want}'"
+                    ));
+                }
                 return Err(format!(
-                    "wrong_thread: tool '{tool}' locked to direct thread '{want}'"
+                    "wrong_thread: tool '{tool}' locked to direct thread '{want}' (use '--thread group_{want}' to bind a group)"
                 ));
             }
         }

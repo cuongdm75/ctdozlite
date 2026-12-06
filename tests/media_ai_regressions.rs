@@ -1,6 +1,6 @@
 //! Regression tests for pure-Rust media WAV codecs, TX audio injection queue, and RX recording.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -49,9 +49,15 @@ fn build_test_wav_with_junk(
     let block_align = channels * (bits / 8);
     let byte_rate = sample_rate * u32::from(block_align);
     let data_len = data.len() as u32;
-    let junk_block = if junk_len > 0 { 8 + junk_len as u32 } else { 0 };
-    let riff_len = 4 + 24 + junk_block + 8 + data_len;
-    let mut out = Vec::with_capacity(12 + 24 + junk_block as usize + 8 + data.len());
+    let data_pad = data.len() & 1;
+    let junk_pad = junk_len & 1;
+    let junk_block = if junk_len > 0 {
+        8 + (junk_len + junk_pad) as u32
+    } else {
+        0
+    };
+    let riff_len = 4 + 24 + junk_block + 8 + data_len + data_pad as u32;
+    let mut out = Vec::with_capacity(12 + 24 + junk_block as usize + 8 + data.len() + data_pad);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_len.to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -66,11 +72,14 @@ fn build_test_wav_with_junk(
     if junk_len > 0 {
         out.extend_from_slice(b"JUNK");
         out.extend_from_slice(&(junk_len as u32).to_le_bytes());
-        out.resize(out.len() + junk_len, 0);
+        out.resize(out.len() + junk_len + junk_pad, 0);
     }
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(data);
+    if data_pad == 1 {
+        out.push(0);
+    }
     out
 }
 
@@ -103,7 +112,7 @@ fn wav_decode_downmixes_48k_stereo_to_16k_mono() {
 }
 
 #[test]
-fn wav_decode_supports_float32_and_rejects_invalid_bytes() {
+fn decode_wav_handles_ieee_float32_when_valid() {
     let mut float_bytes = Vec::with_capacity(160 * 4);
     for _ in 0..160 {
         float_bytes.extend_from_slice(&(-0.35_f32).to_le_bytes());
@@ -112,11 +121,77 @@ fn wav_decode_supports_float32_and_rejects_invalid_bytes() {
     let dec_f32 = media::decode_wav_bytes_to_pcm_16k(&wav_f32).expect("decode float32 wav");
     assert_eq!(dec_f32.len(), 160);
     assert!(dec_f32.iter().all(|&s| (s + 0.35).abs() < 0.001));
+}
+
+#[test]
+fn decode_wav_rejects_corrupt_header_when_invalid() {
     assert!(media::decode_wav_bytes_to_pcm_16k(b"not a wav").is_err());
 }
 
 #[test]
-fn decode_wav_reader_skips_junk_and_truncates_at_10min_bound() {
+fn decode_wav_succeeds_when_junk_chunk_has_odd_length() {
+    let mut pcm_bytes = Vec::with_capacity(160 * 2);
+    for _ in 0..160 {
+        pcm_bytes.extend_from_slice(&8192_i16.to_le_bytes());
+    }
+    let wav = build_test_wav_with_junk(1, 1, 16_000, 16, 65, &pcm_bytes);
+    let decoded = media::decode_wav_bytes_to_pcm_16k(&wav).expect("decode wav after odd JUNK");
+    assert_eq!(decoded.len(), 160);
+    assert!(decoded.iter().all(|&s| (s - 0.25).abs() < 0.01));
+}
+
+#[test]
+fn decode_wav_rejects_truncated_data_chunk_when_header_exceeds_eof() {
+    let pcm_bytes = vec![0_u8; 3200];
+    let full = build_test_wav_with_junk(1, 1, 16_000, 16, 0, &pcm_bytes);
+    let truncated = &full[..full.len() - 100];
+    assert!(media::decode_wav_bytes_to_pcm_16k(truncated).is_err());
+}
+
+#[test]
+fn decode_wav_resamples_48khz_streaming_when_input_is_48khz() {
+    let total_48k = 48_000usize;
+    let mut pcm_bytes = Vec::with_capacity(total_48k * 2);
+    for i in 0..total_48k {
+        let v = ((i as f32 * 440.0 / 48_000.0) * std::f32::consts::TAU).sin() * 0.5;
+        let sample = (v * 32_767.0).round() as i16;
+        pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    let wav = build_test_wav_with_junk(1, 1, 48_000, 16, 0, &pcm_bytes);
+    let decoded = media::decode_wav_bytes_to_pcm_16k(&wav).expect("decode 48kHz multi-block wav");
+    assert!(
+        (15_990..=16_005).contains(&decoded.len()),
+        "unexpected resampled sample count: {}",
+        decoded.len()
+    );
+    let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+    assert!(
+        (rms - 0.3535).abs() < 0.03,
+        "unexpected resampled RMS amplitude: {rms}"
+    );
+}
+
+#[test]
+fn decode_wav_stops_reading_after_max_duration_when_stream_exceeds_cap() {
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: u64,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
     let samples_610s = 16_000 * 610;
     let mut pcm_bytes = Vec::with_capacity(samples_610s * 2);
     for i in 0..samples_610s {
@@ -124,9 +199,18 @@ fn decode_wav_reader_skips_junk_and_truncates_at_10min_bound() {
         pcm_bytes.extend_from_slice(&sample.to_le_bytes());
     }
     let wav = build_test_wav_with_junk(1, 1, 16_000, 16, 64, &pcm_bytes);
-    let mut cursor = Cursor::new(wav);
-    let decoded = media::decode_wav_reader_to_pcm_16k(&mut cursor).expect("stream decode wav");
+    let total_len = wav.len() as u64;
+    let mut reader = CountingReader {
+        inner: Cursor::new(wav),
+        bytes_read: 0,
+    };
+    let decoded = media::decode_wav_reader_to_pcm_16k(&mut reader).expect("stream decode wav");
     assert_eq!(decoded.len(), 16_000 * 600);
+    assert!(
+        reader.bytes_read < total_len - 100_000,
+        "expected trailing 10s unread (bytes_read={} total_len={total_len})",
+        reader.bytes_read
+    );
 }
 
 #[test]
@@ -268,4 +352,137 @@ fn rx_failed_export_survives_call_teardown_and_succeeds_on_retry() {
     )
     .expect("call 702 live buffer remained isolated");
     assert_eq!(call_702_info.duration_ms, 10);
+}
+
+#[test]
+fn rebind_active_media_call_id_migrates_recording_and_tx_owner_when_leg_swaps() {
+    let _g = MediaTestGuard::new("rebind-owner");
+    media::set_active_media_call_owner(Some(7001), 91);
+    media::start_call_audio_recording_for_call(7001, Some("group_77".into()), true).unwrap();
+    assert_eq!(
+        media::enqueue_call_audio_pcm_for_call(7001, &[0.2_f32; 320]).unwrap(),
+        320
+    );
+    media::push_rx_audio_tap_samples_for_gen(91, &[0.3_f32; 320]);
+
+    media::rebind_active_media_call_id(7001, 7002, 91);
+
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(7001)),
+        (false, 0)
+    );
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(7002)),
+        (true, 20)
+    );
+    assert!(media::enqueue_call_audio_pcm_for_call(7001, &[0.1_f32; 160]).is_err());
+    assert_eq!(
+        media::enqueue_call_audio_pcm_for_call(7002, &[0.1_f32; 160]).unwrap(),
+        160
+    );
+    assert_eq!(media::call_audio_queue_ms(), 30);
+}
+
+#[test]
+fn stale_audio_generation_drops_tx_and_rx_access_when_new_call_rebinds() {
+    let _g = MediaTestGuard::new("stale-gen");
+    media::set_active_media_call_owner(Some(7101), 101);
+    let mut stale_tx = media::register_tx_inject_reader_for_gen(101);
+    media::start_call_audio_recording_for_call(7101, Some("u1".into()), false).unwrap();
+    assert_eq!(
+        media::enqueue_call_audio_pcm_for_call(7101, &[0.5_f32; 160]).unwrap(),
+        160
+    );
+
+    media::set_active_media_call_owner(Some(7102), 102);
+    media::start_call_audio_recording_for_call(7102, Some("u2".into()), false).unwrap();
+    assert_eq!(
+        media::enqueue_call_audio_pcm_for_call(7102, &[0.25_f32; 160]).unwrap(),
+        160
+    );
+
+    media::push_rx_audio_tap_samples_for_gen(101, &[0.9_f32; 320]);
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(7102)),
+        (true, 0)
+    );
+
+    assert!(stale_tx.read_frame(160).is_empty());
+    assert_eq!(media::call_audio_queue_ms(), 10);
+}
+
+#[test]
+fn failed_rx_exports_evict_oldest_fifo_when_global_budget_exceeded() {
+    let g = MediaTestGuard::new("fifo-evict");
+    let ro_stub = g.dir.join("ro_evict.wav");
+    std::fs::write(&ro_stub, b"").unwrap();
+    let chunk = vec![0.15_f32; 2_000_000];
+
+    for (cid, gen, tid) in [
+        (7201i64, 201u64, "u1"),
+        (7202i64, 202u64, "u2"),
+        (7203i64, 203u64, "u3"),
+    ] {
+        media::set_active_media_call_owner(Some(cid), gen);
+        media::start_call_audio_recording_for_call(cid, Some(tid.into()), false).unwrap();
+        media::push_rx_audio_tap_samples_for_gen(gen, &chunk);
+        let mut ro_file = std::fs::File::open(&ro_stub).unwrap();
+        assert!(
+            media::write_call_audio_recording_to_file_for_call_with_meta(
+                Some(cid),
+                Some(tid.into()),
+                false,
+                &mut ro_file,
+                &ro_stub,
+                true,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    assert!(matches!(
+        media::lookup_failed_rx_export(Some(7201)),
+        media::FailedExportLookup::Evicted(_)
+    ));
+    assert!(matches!(
+        media::lookup_failed_rx_export(Some(7202)),
+        media::FailedExportLookup::Found(_)
+    ));
+    assert!(matches!(
+        media::lookup_failed_rx_export(Some(7203)),
+        media::FailedExportLookup::Found(_)
+    ));
+    assert_eq!(media::failed_rx_export_summary().evicted_count, 1);
+}
+
+#[test]
+fn call_audio_recording_status_for_call_returns_zero_when_call_id_mismatches() {
+    let _g = MediaTestGuard::new("status-mismatch");
+    media::set_active_media_call_owner(Some(7301), 120);
+    media::start_call_audio_recording_for_call(7301, Some("u1".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(120, &[0.2_f32; 320]);
+
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(7301)),
+        (true, 20)
+    );
+    assert_eq!(
+        media::call_audio_recording_status_for_call(Some(9999)),
+        (false, 0)
+    );
+    assert_eq!(
+        media::call_audio_recording_status_for_call(None),
+        (false, 0)
+    );
+}
+
+#[test]
+fn start_call_audio_recording_for_call_errors_when_owner_mismatches() {
+    let _g = MediaTestGuard::new("start-mismatch");
+    media::set_active_media_call_owner(Some(7401), 130);
+    assert!(media::start_call_audio_recording_for_call(7499, Some("u2".into()), false).is_err());
+
+    media::set_active_media_call_owner(None, 0);
+    assert!(media::start_call_audio_recording_for_call(7499, Some("u2".into()), false).is_err());
 }

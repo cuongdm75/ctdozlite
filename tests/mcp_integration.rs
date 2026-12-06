@@ -1077,8 +1077,10 @@ async fn http_autoreply_rejects_whitespace_padded_ids_with_400() {
     h.shutdown().await;
 }
 
+static AUTOREPLY_CWD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
-async fn autoreply_clear_and_rest_replace_recover_corrupt_file() {
+async fn autoreply_rest_replace_recovers_corrupt_file() {
     struct CwdRestore {
         orig: PathBuf,
     }
@@ -1088,7 +1090,8 @@ async fn autoreply_clear_and_rest_replace_recover_corrupt_file() {
         }
     }
 
-    let fixture = TempFixture::new("autoreply-corrupt");
+    let _cwd_lock = AUTOREPLY_CWD_LOCK.lock().await;
+    let fixture = TempFixture::new("autoreply-corrupt-replace");
     let orig = std::env::current_dir().unwrap();
     let _cwd_guard = CwdRestore { orig };
     std::env::set_current_dir(&fixture.0).unwrap();
@@ -1120,7 +1123,32 @@ async fn autoreply_clear_and_rest_replace_recover_corrupt_file() {
     assert_eq!(st_rep, 200, "body={body_rep}");
     let rep_json: Value = serde_json::from_str(&body_rep).unwrap();
     assert_eq!(rep_json["rules"].as_array().unwrap().len(), 1);
+    let persisted = zalo_rust::api_mcp::load_autoreply_rules_strict()
+        .expect("autoreply rules file must parse cleanly after REST replace");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, "r_rec");
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_autoreply_clear_recovers_corrupt_rules_file_when_called() {
+    struct CwdRestore {
+        orig: PathBuf,
+    }
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.orig);
+        }
+    }
+
+    let _cwd_lock = AUTOREPLY_CWD_LOCK.lock().await;
+    let fixture = TempFixture::new("autoreply-corrupt-clear");
+    let orig = std::env::current_dir().unwrap();
+    let _cwd_guard = CwdRestore { orig };
+    std::env::set_current_dir(&fixture.0).unwrap();
+
+    let h = LoopbackHttpHarness::start("http-autoreply-clear", false).await;
     std::fs::write(zalo_rust::api_mcp::AUTOREPLY_FILE, "{corrupt-again").unwrap();
     let clr = zalo_rust::api_mcp::execute_tool(
         &h.rt,

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use crate::scheduler;
 use crate::store::MessageStore;
@@ -132,7 +132,7 @@ struct PendingStdioTask {
     handle: tokio::task::JoinHandle<()>,
 }
 
-fn request_is_mutating(item: &Value) -> bool {
+pub fn request_is_mutating(item: &Value) -> bool {
     let Some(method) = item.get("method").and_then(Value::as_str) else {
         return false;
     };
@@ -144,10 +144,12 @@ fn request_is_mutating(item: &Value) -> bool {
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let action = params
-        .and_then(|p| p.get("arguments"))
+    let args = params.and_then(|p| p.get("arguments"));
+    let action = args
         .and_then(|a| a.get("action"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match tool_name {
         "zalo_status"
         | "zalo_validate_session"
@@ -157,20 +159,25 @@ fn request_is_mutating(item: &Value) -> bool {
         | "zalo_get_group_info"
         | "zalo_find_user_by_phone"
         | "zalo_get_user_status"
-        | "zalo_get_messages"
         | "zalo_get_events"
         | "zalo_wait_for_events"
         | "zalo_search_stickers"
         | "zalo_list_attachments"
         | "zalo_search_messages"
         | "zalo_call_status"
-        | "zalo_call_list_devices"
-        | "zalo_call_capture_frame" => false,
-        "zalo_accounts" | "zalo_manage_scheduled" | "zalo_configure_autoreply" => {
-            matches!(action, Some("list"))
-        }
-        "zalo_call_record_audio" => matches!(action, Some("status")),
-        "zalo_privacy" => matches!(action, None | Some("status")),
+        | "zalo_call_list_devices" => false,
+        "zalo_get_messages" => args
+            .and_then(|a| a.get("sync_remote"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "zalo_call_capture_frame" => args
+            .and_then(|a| a.get("save_to_disk"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "zalo_accounts" | "zalo_configure_autoreply" => !matches!(action, None | Some("list")),
+        "zalo_manage_scheduled" => !matches!(action, Some("list")),
+        "zalo_call_record_audio" => !matches!(action, Some("status")),
+        "zalo_privacy" => !matches!(action, None | Some("status")),
         _ => true,
     }
 }
@@ -424,11 +431,17 @@ pub async fn run_mcp_stdio_with_channels(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             let mut timed_out = Vec::with_capacity(pending_tasks.len());
+            let mut aborted_handles = Vec::with_capacity(pending_tasks.len());
             for (task_id, task) in pending_tasks.drain() {
                 task.handle.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(250), task.handle).await;
+                aborted_handles.push(task.handle);
                 timed_out.push((task_id, task.is_batch, task.members));
             }
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                futures_util::future::join_all(aborted_handles),
+            )
+            .await;
             let mut finished_ids = std::collections::HashSet::new();
             while let Ok((task_id, maybe_payload)) = done_rx.try_recv() {
                 finished_ids.insert(task_id);
@@ -965,6 +978,36 @@ async fn handle_rest_request_inner(
                         tokio::task::spawn_blocking(move || {
                             let mut threads = load_account_threads(&uin, &db, 50);
                             threads.retain(|t| cfg_allow.is_thread_allowed(&t.id));
+                            threads.sort_by(|a, b| {
+                                let a_ts = a
+                                    .messages
+                                    .iter()
+                                    .map(|m| crate::clock::normalize_ts_ms(m.ts))
+                                    .max()
+                                    .unwrap_or(0)
+                                    .max(crate::clock::normalize_ts_ms(
+                                        a.presentation.last_message_ts,
+                                    ));
+                                let b_ts = b
+                                    .messages
+                                    .iter()
+                                    .map(|m| crate::clock::normalize_ts_ms(m.ts))
+                                    .max()
+                                    .unwrap_or(0)
+                                    .max(crate::clock::normalize_ts_ms(
+                                        b.presentation.last_message_ts,
+                                    ));
+                                b_ts.cmp(&a_ts).then_with(|| a.id.cmp(&b.id))
+                            });
+                            threads.truncate(50);
+                            for t in &mut threads {
+                                t.messages
+                                    .sort_by_key(|m| crate::clock::normalize_ts_ms(m.ts));
+                                if t.messages.len() > 50 {
+                                    let drop_n = t.messages.len() - 50;
+                                    t.messages.drain(..drop_n);
+                                }
+                            }
                             let mut sched =
                                 scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
                             sched.retain(|s| cfg_allow.is_thread_allowed(&s.thread_id));
@@ -1182,8 +1225,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn read_http_request(
-    stream: &mut TcpStream,
+async fn read_http_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
 ) -> std::result::Result<ParsedHttpRequest, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -1361,8 +1404,8 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     body_bytes: &[u8],
     extra_headers: &[(&str, &str)],
@@ -1389,8 +1432,8 @@ async fn write_http_response(
     let _ = stream.flush().await;
 }
 
-async fn stream_sse_events(
-    mut stream: TcpStream,
+async fn stream_sse_events<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
     runtime: Arc<McpRuntime>,
     session_id: String,
     cors_origin: Option<String>,
@@ -1472,6 +1515,117 @@ async fn stream_sse_events(
     }
 }
 
+/// Process a single HTTP REST, Streamable HTTP (`/mcp`), or SSE connection over any async
+/// byte stream (used by both the TCP listener and in-memory duplex transport tests).
+pub async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    rt: Arc<McpRuntime>,
+    mut stream: S,
+    sid: String,
+) {
+    let req = match read_http_request(&mut stream).await {
+        Ok(r) => r,
+        Err(HttpReadError::Closed) => return,
+        Err(HttpReadError::Status(code, msg)) => {
+            let body = json!({ "error": msg }).to_string();
+            write_http_response(&mut stream, code, body.as_bytes(), &[], None).await;
+            return;
+        }
+    };
+
+    let cors = local_cors_origin(&req.headers);
+
+    let host_ok = req
+        .headers
+        .get("host")
+        .is_some_and(|h| is_localhost_host_header(h));
+    if !host_ok {
+        let body = json!({
+            "error": "Từ chối Host header không phải localhost (bảo vệ DNS rebinding)"
+        })
+        .to_string();
+        write_http_response(&mut stream, 403, body.as_bytes(), &[], cors.as_deref()).await;
+        return;
+    }
+
+    if req.headers.contains_key("origin") && cors.is_none() {
+        let body = json!({
+            "error": "Từ chối Origin header không hợp lệ (MCP 2025-03-26)"
+        })
+        .to_string();
+        write_http_response(&mut stream, 403, body.as_bytes(), &[], None).await;
+        return;
+    }
+
+    let method_up = req.method.to_ascii_uppercase();
+    if method_up == "OPTIONS" {
+        let extra = [
+            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+            (
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, Mcp-Session-Id",
+            ),
+            ("Mcp-Session-Id", sid.as_str()),
+        ];
+        write_http_response(&mut stream, 204, &[], &extra, cors.as_deref()).await;
+        return;
+    }
+
+    let expected_token = rt.config.api_token.as_deref().unwrap_or("");
+    if !is_bearer_authorized(&req.headers, expected_token) {
+        let body = json!({ "error": "Thiếu hoặc sai Bearer token" }).to_string();
+        write_http_response(
+            &mut stream,
+            401,
+            body.as_bytes(),
+            &[("WWW-Authenticate", "Bearer realm=\"ctdozlite-mcp\"")],
+            cors.as_deref(),
+        )
+        .await;
+        return;
+    }
+
+    let path = req
+        .target
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(&req.target)
+        .trim_end_matches('/');
+    if method_up == "GET" && matches!(path, "/mcp" | "/api/v1/mcp/events") {
+        stream_sse_events(stream, rt, sid, cors).await;
+        return;
+    }
+
+    let is_mcp_post = method_up == "POST" && matches!(path, "/mcp" | "/api/v1/mcp");
+    let (status, payload) =
+        handle_rest_request_with_runtime(&rt, &req.method, &req.target, &req.body).await;
+
+    if is_mcp_post && status == 202 {
+        write_http_response(
+            &mut stream,
+            202,
+            &[],
+            &[("Mcp-Session-Id", sid.as_str())],
+            cors.as_deref(),
+        )
+        .await;
+        return;
+    }
+
+    let body_bytes = payload.to_string().into_bytes();
+    if is_mcp_post {
+        write_http_response(
+            &mut stream,
+            status,
+            &body_bytes,
+            &[("Mcp-Session-Id", sid.as_str())],
+            cors.as_deref(),
+        )
+        .await;
+    } else {
+        write_http_response(&mut stream, status, &body_bytes, &[], cors.as_deref()).await;
+    }
+}
+
 /// Bind the local HTTP REST + Streamable HTTP (`/mcp`) + SSE server to `127.0.0.1:<port>`
 /// and serve until runtime shutdown.
 ///
@@ -1517,125 +1671,14 @@ pub async fn serve_http_on_listener(runtime: Arc<McpRuntime>, listener: TcpListe
                 }
             }
             accept_res = listener.accept() => {
-                let (mut stream, _) = match accept_res {
+                let (stream, _) = match accept_res {
                     Ok(conn) => conn,
                     Err(_) => continue,
                 };
                 let rt = Arc::clone(&runtime);
                 let sid = session_id.clone();
                 tokio::spawn(async move {
-                    let req = match read_http_request(&mut stream).await {
-                        Ok(r) => r,
-                        Err(HttpReadError::Closed) => return,
-                        Err(HttpReadError::Status(code, msg)) => {
-                            let body = json!({ "error": msg }).to_string();
-                            write_http_response(&mut stream, code, body.as_bytes(), &[], None).await;
-                            return;
-                        }
-                    };
-
-                    let cors = local_cors_origin(&req.headers);
-
-                    let host_ok = req
-                        .headers
-                        .get("host")
-                        .is_some_and(|h| is_localhost_host_header(h));
-                    if !host_ok {
-                        let body = json!({
-                            "error": "Từ chối Host header không phải localhost (bảo vệ DNS rebinding)"
-                        })
-                        .to_string();
-                        write_http_response(
-                            &mut stream,
-                            403,
-                            body.as_bytes(),
-                            &[],
-                            cors.as_deref(),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    if req.headers.contains_key("origin") && cors.is_none() {
-                        let body = json!({
-                            "error": "Từ chối Origin header không hợp lệ (MCP 2025-03-26)"
-                        })
-                        .to_string();
-                        write_http_response(&mut stream, 403, body.as_bytes(), &[], None).await;
-                        return;
-                    }
-
-                    let method_up = req.method.to_ascii_uppercase();
-                    if method_up == "OPTIONS" {
-                        let extra = [
-                            ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
-                            (
-                                "Access-Control-Allow-Headers",
-                                "Content-Type, Authorization, Mcp-Session-Id",
-                            ),
-                            ("Mcp-Session-Id", sid.as_str()),
-                        ];
-                        write_http_response(&mut stream, 204, &[], &extra, cors.as_deref()).await;
-                        return;
-                    }
-
-                    let expected_token = rt.config.api_token.as_deref().unwrap_or("");
-                    if !is_bearer_authorized(&req.headers, expected_token) {
-                        let body = json!({ "error": "Thiếu hoặc sai Bearer token" }).to_string();
-                        write_http_response(
-                            &mut stream,
-                            401,
-                            body.as_bytes(),
-                            &[("WWW-Authenticate", "Bearer realm=\"ctdozlite-mcp\"")],
-                            cors.as_deref(),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let path = req
-                        .target
-                        .split_once('?')
-                        .map(|(p, _)| p)
-                        .unwrap_or(&req.target)
-                        .trim_end_matches('/');
-                    if method_up == "GET" && matches!(path, "/mcp" | "/api/v1/mcp/events") {
-                        stream_sse_events(stream, rt, sid, cors).await;
-                        return;
-                    }
-
-                    let is_mcp_post =
-                        method_up == "POST" && matches!(path, "/mcp" | "/api/v1/mcp");
-                    let (status, payload) =
-                        handle_rest_request_with_runtime(&rt, &req.method, &req.target, &req.body)
-                            .await;
-
-                    if is_mcp_post && status == 202 {
-                        write_http_response(
-                            &mut stream,
-                            202,
-                            &[],
-                            &[("Mcp-Session-Id", sid.as_str())],
-                            cors.as_deref(),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let body_bytes = payload.to_string().into_bytes();
-                    if is_mcp_post {
-                        write_http_response(
-                            &mut stream,
-                            status,
-                            &body_bytes,
-                            &[("Mcp-Session-Id", sid.as_str())],
-                            cors.as_deref(),
-                        )
-                        .await;
-                    } else {
-                        write_http_response(&mut stream, status, &body_bytes, &[], cors.as_deref())
-                            .await;
-                    }
+                    handle_http_stream(rt, stream, sid).await;
                 });
             }
         }

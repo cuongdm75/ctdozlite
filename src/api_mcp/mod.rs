@@ -23,17 +23,27 @@ pub use events::{McpEvent, McpEventBus};
 pub use protocol::handle_mcp_message;
 pub use runtime::{
     edit_autoreply_rules, load_account_threads, load_autoreply_rules, load_autoreply_rules_strict,
-    match_autoreply_rule, replace_autoreply_rules, save_autoreply_rules, validate_autoreply_rule,
-    AutoReplyRule, CallRuntimeState, CapturedVideoFrame, McpRuntime, SessionContext,
-    AUTOREPLY_FILE, DEFAULT_API_PORT,
+    match_autoreply_rule, replace_autoreply_rules, resolve_db_for_uin_with_fallback,
+    save_autoreply_rules, validate_autoreply_rule, AutoReplyRule, CallRuntimeState,
+    CapturedVideoFrame, DownloadHook, McpRuntime, SessionContext, AUTOREPLY_FILE, DEFAULT_API_PORT,
 };
 pub use tools::{execute_tool, list_tool_definitions, ToolResult};
 pub use transport::{
-    handle_rest_request_with_runtime, run_local_http_server_with_runtime,
-    run_mcp_stdio_server_with_runtime, run_mcp_stdio_with_channels, serve_http_on_listener,
+    handle_http_stream, handle_rest_request_with_runtime, request_is_mutating,
+    run_local_http_server_with_runtime, run_mcp_stdio_server_with_runtime,
+    run_mcp_stdio_with_channels, serve_http_on_listener,
 };
 
-struct RuntimeShutdownGuard(Arc<McpRuntime>);
+/// RAII guard that signals [`McpRuntime::shutdown`] when dropped, stopping background workers and
+/// the VoIP call bridge on normal exit, cancellation, or startup error.
+pub struct RuntimeShutdownGuard(Arc<McpRuntime>);
+
+impl RuntimeShutdownGuard {
+    /// Wrap `runtime` in a guard that calls [`McpRuntime::shutdown`] on drop.
+    pub fn new(runtime: Arc<McpRuntime>) -> Self {
+        Self(runtime)
+    }
+}
 
 impl Drop for RuntimeShutdownGuard {
     fn drop(&mut self) {
@@ -65,7 +75,7 @@ pub async fn handle_mcp_request_bound(
         ..McpConfig::default()
     };
     let runtime = McpRuntime::new(Arc::clone(session), db_path.to_string(), cfg);
-    let _guard = RuntimeShutdownGuard(Arc::clone(&runtime));
+    let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     protocol::handle_mcp_message(&runtime, req).await
 }
 
@@ -82,7 +92,7 @@ pub async fn handle_rest_request(
         ..McpConfig::default()
     };
     let runtime = McpRuntime::new(Arc::clone(session), db_path.to_string(), cfg);
-    let _guard = RuntimeShutdownGuard(Arc::clone(&runtime));
+    let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     transport::handle_rest_request_with_runtime(&runtime, method, path_and_query, body).await
 }
 
@@ -110,6 +120,7 @@ pub async fn run_mcp_stdio_server_bound(
         cfg.bound_thread = bound;
     }
     let runtime = McpRuntime::new(session, db_path.to_string(), cfg);
+    let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     runtime.start_background_workers();
     transport::run_mcp_stdio_server_with_runtime(runtime).await
 }
@@ -119,8 +130,10 @@ pub async fn run_mcp_stdio_server_bound(
 /// Background sync stays disabled (`enable_background_sync: false`) so GUI/TUI hosts that already
 /// own WebSocket and polling loops do not duplicate work. Standalone HTTP callers that need
 /// background WebSocket, polling, and scheduler workers must set `cfg.enable_background_sync = true`
-/// before calling [`McpRuntime::new`], invoke [`McpRuntime::start_background_workers`], and then
-/// pass the runtime to [`run_local_http_server_with_runtime`].
+/// before calling [`McpRuntime::new`], wrap the runtime in [`RuntimeShutdownGuard::new`] so early
+/// bind/token failures or cancellations stop background tasks, invoke
+/// [`McpRuntime::start_background_workers`], and pass the runtime to
+/// [`run_local_http_server_with_runtime`].
 ///
 /// # Errors
 /// Returns an error if CLI/env config is invalid, `CTDOZLITE_API_TOKEN` is missing, or binding
@@ -133,5 +146,6 @@ pub async fn run_local_http_server(
     let args: Vec<String> = std::env::args().collect();
     let cfg = McpConfig::from_cli_and_env(&args).map_err(|e| anyhow::anyhow!("{e}"))?;
     let runtime = McpRuntime::new(session, db_path, cfg);
+    let _guard = RuntimeShutdownGuard::new(Arc::clone(&runtime));
     transport::run_local_http_server_with_runtime(runtime, port).await
 }

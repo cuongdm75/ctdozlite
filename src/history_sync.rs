@@ -43,7 +43,7 @@ impl Drop for PhoneSyncV1Request {
 async fn persist_thread_snapshot(db_path: &str, snapshot: Thread) -> Result<usize> {
     let acc_db = db_path.to_string();
     tokio::task::spawn_blocking(move || {
-        let n = store::persist_threads(
+        let n = store::persist_received_messages(
             &mut MessageStore::open(&acc_db)?,
             std::slice::from_ref(&snapshot),
         )?;
@@ -72,16 +72,21 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
 /// # Errors
 /// Returns an error if hydrating/persisting SQLite or fetching cloud history fails.
 pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> Result<usize> {
-    let id = t.id.clone();
+    let remote_id = t.id.clone();
     let db_path = db_path.to_string();
 
     let db_for_load = db_path.clone();
-    let id_for_load = id.clone();
+    let id_for_load = remote_id.clone();
     let mut loaded_thread = t.clone();
     let (loaded_thread, oldest_db) = tokio::task::spawn_blocking(move || {
         let oldest = MessageStore::open(&db_for_load).ok().and_then(|st| {
+            if let Ok(storage_key) =
+                st.canonical_storage_thread_id(&id_for_load, loaded_thread.is_group)
+            {
+                loaded_thread.id = storage_key;
+            }
             let _ = st.hydrate_single_thread(&mut loaded_thread, 1000);
-            st.oldest_msg_id(&id_for_load)
+            st.oldest_msg_id(&loaded_thread.id)
         });
         (loaded_thread, oldest)
     })
@@ -93,7 +98,7 @@ pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> 
     let mut cursor = oldest_db.unwrap_or_default();
 
     if t.messages.is_empty() {
-        let resp = match chat::get_cloud_messages(s, &t.id, "0", false, PAGE).await {
+        let resp = match chat::get_cloud_messages(s, &remote_id, "0", false, PAGE).await {
             Ok(r) => r,
             Err(e) if chat::is_cloud_stop_retry(&e) => return Ok(0),
             Err(e) => return Err(e),
@@ -118,7 +123,7 @@ pub async fn sync_thread_with_db(s: &Session, t: &mut Thread, db_path: &str) -> 
         if CANCEL.load(Ordering::Relaxed) {
             break;
         }
-        let resp = match chat::get_cloud_messages(s, &t.id, &cursor, is_old, PAGE).await {
+        let resp = match chat::get_cloud_messages(s, &remote_id, &cursor, is_old, PAGE).await {
             Ok(r) => r,
             Err(e) if chat::is_cloud_stop_retry(&e) => break,
             Err(e) => return Err(e),

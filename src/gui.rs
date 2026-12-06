@@ -1607,9 +1607,15 @@ impl QuoteJump {
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
 
-/// Coalesced per-stream decoded call video frames (`None` marks a cleared stream) for headless consumers.
-pub type HeadlessFrameMap =
-    std::sync::Arc<std::sync::Mutex<HashMap<String, (Option<i64>, Option<egui::ColorImage>)>>>;
+/// Coalesced per-stream video slot preserving pending clear invalidations independently of newer frames.
+#[derive(Default)]
+pub struct HeadlessFrameSlot {
+    pub pending_clear: Option<Option<i64>>,
+    pub latest_frame: Option<(Option<i64>, egui::ColorImage)>,
+}
+
+/// Coalesced per-stream decoded call video frames and pending stream clears for headless consumers.
+pub type HeadlessFrameMap = std::sync::Arc<std::sync::Mutex<HashMap<String, HeadlessFrameSlot>>>;
 
 /// Headless control event tagged with its originating `(call_id, thread_id)`.
 pub type HeadlessCtrlTx = Sender<(GuiEvent, Option<i64>, Option<String>)>;
@@ -1716,14 +1722,25 @@ impl GuiTx {
             match ev {
                 GuiEvent::StickerImageReady { key, image } if key.starts_with("call_") => {
                     if let Ok(mut guard) = frames.lock() {
-                        guard.insert(key, (self.call_id, Some(image)));
+                        let slot = guard.entry(key).or_default();
+                        slot.latest_frame = Some((self.call_id, image));
                     }
                     notify.notify_one();
                     return Ok(());
                 }
                 GuiEvent::StickerImageFailed { key, .. } if key.starts_with("call_") => {
                     if let Ok(mut guard) = frames.lock() {
-                        guard.insert(key, (self.call_id, None));
+                        let slot = guard.entry(key).or_default();
+                        slot.latest_frame = None;
+                        match (slot.pending_clear, self.call_id) {
+                            (Some(None), _) => {}
+                            (Some(Some(prev)), Some(cur)) if prev != cur => {
+                                slot.pending_clear = Some(None);
+                            }
+                            _ => {
+                                slot.pending_clear = Some(self.call_id);
+                            }
+                        }
                     }
                     notify.notify_one();
                     return Ok(());

@@ -7,23 +7,27 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use eframe::egui::{Color32, ColorImage};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use zalo_rust::api_mcp::{
-    constant_time_eq, execute_tool, handle_mcp_message, handle_rest_request_with_runtime,
-    match_autoreply_rule, run_mcp_stdio_with_channels, serve_http_on_listener,
-    validate_autoreply_rule, AutoReplyRule, McpConfig, McpEventBus, McpRuntime,
+    constant_time_eq, execute_tool, handle_http_stream, handle_mcp_message,
+    handle_rest_request_with_runtime, match_autoreply_rule, request_is_mutating,
+    resolve_db_for_uin_with_fallback, run_mcp_stdio_with_channels, validate_autoreply_rule,
+    AutoReplyRule, McpConfig, McpEventBus, McpRuntime,
 };
 use zalo_rust::call::{CallEvent, CallSnapshot};
 use zalo_rust::chat::{PollState, Thread};
+use zalo_rust::gui::{GuiEvent, GuiTx, HeadlessFrameMap};
 use zalo_rust::media;
 use zalo_rust::scheduler;
 use zalo_rust::session::Session;
-use zalo_rust::store::{self, MessageStore, SearchFilter, StoredMessage, StoredThread};
+use zalo_rust::store::{
+    self, MessageStore, SearchFilter, StoredMessage, StoredThread, ThreadKeyResolution,
+};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 static AUDIO_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -118,48 +122,55 @@ fn make_test_runtime(cfg: McpConfig, db_path: String) -> Arc<McpRuntime> {
     McpRuntime::new(shared, db_path, cfg)
 }
 
-async fn read_raw_http_response(stream: &mut tokio::net::TcpStream) -> (u16, String, String) {
-    let mut raw = Vec::new();
-    let mut tmp = [0u8; 2048];
-    let header_end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        let n = stream.read(&mut tmp).await.unwrap();
-        assert!(n > 0, "unexpected EOF waiting for HTTP response headers");
-        raw.extend_from_slice(&tmp[..n]);
-    };
-    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let cl: usize = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                v.trim().parse().ok()
-            } else {
-                None
+async fn read_raw_http_response<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> (u16, String, String) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
             }
-        })
-        .unwrap_or(0);
-    let body_start = header_end + 4;
-    while raw.len() < body_start + cl {
-        let n = stream.read(&mut tmp).await.unwrap();
-        if n == 0 {
-            break;
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for HTTP response headers");
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let cl: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while raw.len() < body_start + cl {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
         }
-        raw.extend_from_slice(&tmp[..n]);
-    }
-    let body = String::from_utf8_lossy(&raw[body_start..body_start + cl]).to_string();
-    (status, head, body)
+        let body_end = (body_start + cl).min(raw.len());
+        let body = String::from_utf8_lossy(&raw[body_start..body_end]).to_string();
+        (status, head, body)
+    })
+    .await
+    .expect("stalled HTTP response")
 }
 
 #[test]
@@ -264,8 +275,8 @@ async fn mcp_initialize_negotiates_protocol_version_and_capabilities() {
 }
 
 #[tokio::test]
-async fn mcp_notification_returns_none_and_ping_returns_empty_object() {
-    let ws = TempWorkspace::new("ping");
+async fn mcp_notification_returns_none_when_id_omitted() {
+    let ws = TempWorkspace::new("notify");
     let rt = make_test_runtime(
         McpConfig {
             download_dir: ws.dir.join("dl"),
@@ -280,6 +291,20 @@ async fn mcp_notification_returns_none_and_ping_returns_empty_object() {
     )
     .await
     .is_none());
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_ping_returns_empty_object_when_requested() {
+    let ws = TempWorkspace::new("ping");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
     let pong = handle_mcp_message(&rt, &json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }))
         .await
         .unwrap();
@@ -630,6 +655,13 @@ async fn allowed_threads_blocks_disallowed_messages_resource_and_search() {
 
     let global_search = execute_tool(&rt, "zalo_search_messages", &json!({ "query": "" })).await;
     let results = global_search.json_payload["results"].as_array().unwrap();
+    let ids: HashSet<&str> = results
+        .iter()
+        .filter_map(|r| r["message"]["msg_id"].as_str())
+        .collect();
+    assert!(ids.contains("m1"), "expected seeded u1 msg m1 in results");
+    assert!(ids.contains("m2"), "expected seeded u1 msg m2 in results");
+    assert!(!ids.contains("m3"), "disallowed u2 msg m3 must be excluded");
     assert!(results.iter().all(|r| r["message"]["thread_id"] != "u2"));
     rt.shutdown();
 }
@@ -838,21 +870,25 @@ async fn http_transport_rejects_dns_rebinding_host_with_403() {
         },
         ws.db_path(),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let rt_srv = Arc::clone(&rt);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_http_on_listener(rt_srv, listener).await;
-    });
+    let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(handle_http_stream(
+        Arc::clone(&rt),
+        server_io,
+        "test-sid-403".into(),
+    ));
 
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let req = "GET /api/v1/status HTTP/1.1\r\nHost: evil.attacker.example\r\nAuthorization: Bearer secret-token-xyz\r\n\r\n";
-    s.write_all(req.as_bytes()).await.unwrap();
-    let (status, _, _) = read_raw_http_response(&mut s).await;
+    client_io.write_all(req.as_bytes()).await.unwrap();
+    client_io.flush().await.unwrap();
+    let (status, _, _) = read_raw_http_response(&mut client_io).await;
     assert_eq!(status, 403);
 
     rt.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(1), srv_task).await;
+    drop(client_io);
+    tokio::time::timeout(Duration::from_secs(1), srv_task)
+        .await
+        .expect("http stream task exited cleanly")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -866,24 +902,25 @@ async fn http_transport_rejects_wrong_bearer_with_401() {
         },
         ws.db_path(),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let rt_srv = Arc::clone(&rt);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_http_on_listener(rt_srv, listener).await;
-    });
+    let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(handle_http_stream(
+        Arc::clone(&rt),
+        server_io,
+        "test-sid-401".into(),
+    ));
 
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer wrong\r\n\r\n",
-        addr.port()
-    );
-    s.write_all(req.as_bytes()).await.unwrap();
-    let (status, _, _) = read_raw_http_response(&mut s).await;
+    let req = "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:17890\r\nAuthorization: Bearer wrong\r\n\r\n";
+    client_io.write_all(req.as_bytes()).await.unwrap();
+    client_io.flush().await.unwrap();
+    let (status, _, _) = read_raw_http_response(&mut client_io).await;
     assert_eq!(status, 401);
 
     rt.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(1), srv_task).await;
+    drop(client_io);
+    tokio::time::timeout(Duration::from_secs(1), srv_task)
+        .await
+        .expect("http stream task exited cleanly")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -897,28 +934,29 @@ async fn http_transport_reassembles_fragmented_post_and_sets_session_id() {
         },
         ws.db_path(),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let rt_srv = Arc::clone(&rt);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_http_on_listener(rt_srv, listener).await;
-    });
+    let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(handle_http_stream(
+        Arc::clone(&rt),
+        server_io,
+        "test-sid-frag".into(),
+    ));
 
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let payload = r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#;
     let part1 = format!(
-        "POST /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer secret-token-xyz\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-        addr.port(),
+        "POST /mcp HTTP/1.1\r\nHost: localhost:17890\r\nAuthorization: Bearer secret-token-xyz\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         payload.len(),
         &payload[..12]
     );
-    s.write_all(part1.as_bytes()).await.unwrap();
-    s.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    s.write_all(&payload.as_bytes()[12..]).await.unwrap();
-    s.flush().await.unwrap();
+    client_io.write_all(part1.as_bytes()).await.unwrap();
+    client_io.flush().await.unwrap();
+    tokio::task::yield_now().await;
+    client_io
+        .write_all(&payload.as_bytes()[12..])
+        .await
+        .unwrap();
+    client_io.flush().await.unwrap();
 
-    let (status, head, body) = read_raw_http_response(&mut s).await;
+    let (status, head, body) = read_raw_http_response(&mut client_io).await;
     assert_eq!(status, 200);
     assert!(head.to_ascii_lowercase().contains("mcp-session-id:"));
     let parsed: Value = serde_json::from_str(&body).unwrap();
@@ -926,7 +964,11 @@ async fn http_transport_reassembles_fragmented_post_and_sets_session_id() {
     assert_eq!(parsed["result"], json!({}));
 
     rt.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(1), srv_task).await;
+    drop(client_io);
+    tokio::time::timeout(Duration::from_secs(1), srv_task)
+        .await
+        .expect("http stream task exited cleanly")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -940,20 +982,17 @@ async fn http_transport_delivers_live_events_over_sse() {
         },
         ws.db_path(),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let rt_srv = Arc::clone(&rt);
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_http_on_listener(rt_srv, listener).await;
-    });
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(handle_http_stream(
+        Arc::clone(&rt),
+        server_io,
+        "test-sid-sse".into(),
+    ));
 
-    let s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let (read_half, mut write_half) = s.into_split();
-    let req = format!(
-        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer secret-token-xyz\r\nAccept: text/event-stream\r\n\r\n",
-        addr.port()
-    );
+    let (read_half, mut write_half) = tokio::io::split(client_io);
+    let req = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:17890\r\nAuthorization: Bearer secret-token-xyz\r\nAccept: text/event-stream\r\n\r\n";
     write_half.write_all(req.as_bytes()).await.unwrap();
+    write_half.flush().await.unwrap();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
     let mut saw_sse_header = false;
@@ -999,7 +1038,12 @@ async fn http_transport_delivers_live_events_over_sse() {
     assert!(saw_event, "expected live event delivered over SSE");
 
     rt.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(1), srv_task).await;
+    drop(write_half);
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(1), srv_task)
+        .await
+        .expect("sse stream task exited cleanly")
+        .unwrap();
 }
 
 #[test]
@@ -1422,7 +1466,7 @@ fn store_delete_message_exact_requires_matching_thread() {
 }
 
 #[test]
-fn store_explain_global_history_plan_uses_idx_messages_ts_without_temp_btree() {
+fn store_explain_query_plans_use_ts_indexes_without_temp_btree() {
     let ws = TempWorkspace::new("store-idx");
     let db = ws.db_path();
     let st = MessageStore::open(&db).unwrap();
@@ -1432,11 +1476,78 @@ fn store_explain_global_history_plan_uses_idx_messages_ts_without_temp_btree() {
         let joined = plan.join(" | ").to_ascii_uppercase();
         assert!(
             joined.contains("IDX_MESSAGES_TS"),
-            "expected IDX_MESSAGES_TS in plan (with_cursor={with_cursor}): {joined}"
+            "expected IDX_MESSAGES_TS in global history plan (with_cursor={with_cursor}): {joined}"
         );
         assert!(
             !joined.contains("TEMP B-TREE"),
-            "unexpected TEMP B-TREE sort in plan (with_cursor={with_cursor}): {joined}"
+            "unexpected TEMP B-TREE sort in global history plan (with_cursor={with_cursor}): {joined}"
+        );
+    }
+
+    for cursor in [None, Some((1_700_000_002_000_i64, 42_i64))] {
+        let global_search = SearchFilter {
+            query: "báo cáo".into(),
+            ..Default::default()
+        };
+        let g_plan = st
+            .explain_search_messages_plan(&global_search, cursor)
+            .unwrap()
+            .join(" | ")
+            .to_ascii_uppercase();
+        assert!(
+            g_plan.contains("IDX_MESSAGES_TS"),
+            "expected IDX_MESSAGES_TS in global search plan (cursor={cursor:?}): {g_plan}"
+        );
+        assert!(
+            !g_plan.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in global search plan (cursor={cursor:?}): {g_plan}"
+        );
+
+        let thread_search = SearchFilter {
+            query: "báo cáo".into(),
+            thread_id: Some("u1".into()),
+            ..Default::default()
+        };
+        let t_plan = st
+            .explain_search_messages_plan(&thread_search, cursor)
+            .unwrap()
+            .join(" | ")
+            .to_ascii_uppercase();
+        assert!(
+            t_plan.contains("IDX_THREAD_TS"),
+            "expected IDX_THREAD_TS in thread search plan (cursor={cursor:?}): {t_plan}"
+        );
+        assert!(
+            !t_plan.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in thread search plan (cursor={cursor:?}): {t_plan}"
+        );
+
+        let g_att = st
+            .explain_list_attachments_plan(None, cursor)
+            .unwrap()
+            .join(" | ")
+            .to_ascii_uppercase();
+        assert!(
+            g_att.contains("IDX_MESSAGES_TS"),
+            "expected IDX_MESSAGES_TS in global attachments plan (cursor={cursor:?}): {g_att}"
+        );
+        assert!(
+            !g_att.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in global attachments plan (cursor={cursor:?}): {g_att}"
+        );
+
+        let t_att = st
+            .explain_list_attachments_plan(Some("u1"), cursor)
+            .unwrap()
+            .join(" | ")
+            .to_ascii_uppercase();
+        assert!(
+            t_att.contains("IDX_THREAD_TS"),
+            "expected IDX_THREAD_TS in thread attachments plan (cursor={cursor:?}): {t_att}"
+        );
+        assert!(
+            !t_att.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in thread attachments plan (cursor={cursor:?}): {t_att}"
         );
     }
 }
@@ -1732,10 +1843,13 @@ async fn zalo_manage_scheduled_cancel_publishes_thread_id_and_hides_disallowed_e
     assert!(!cancel_disallowed.is_error);
     assert!(!cancel_missing.is_error);
     assert_eq!(cancel_disallowed.json_payload["cancelled"], json!(false));
-    assert_eq!(cancel_missing.json_payload["cancelled"], json!(false));
+    let mut disallowed_norm = cancel_disallowed.json_payload.clone();
+    let mut missing_norm = cancel_missing.json_payload.clone();
+    disallowed_norm["id"] = json!(0);
+    missing_norm["id"] = json!(0);
     assert_eq!(
-        cancel_disallowed.json_payload.get("ok"),
-        cancel_missing.json_payload.get("ok")
+        disallowed_norm, missing_norm,
+        "disallowed scheduled cancel response must be identical to missing item"
     );
     let dump = cancel_disallowed.json_payload.to_string();
     assert!(!dump.contains("u_secret"));
@@ -1775,15 +1889,17 @@ async fn stdio_channels_eof_drain_reports_unknown_for_started_mutating_tool() {
         ws.db_path(),
     );
 
-    let slow_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let slow_addr = slow_srv.local_addr().unwrap();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let srv_handle = tokio::spawn(async move {
-        if let Ok((_sock, _)) = slow_srv.accept().await {
-            let _ = started_tx.send(());
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
+    let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    rt.set_download_hook(Some(Arc::new(move |_url| {
+        let tx = Arc::clone(&started_tx);
+        Box::pin(async move {
+            if let Some(ch) = tx.lock().unwrap().take() {
+                let _ = ch.send(());
+            }
+            std::future::pending::<Result<Vec<u8>, String>>().await
+        })
+    })));
 
     let (in_tx, in_rx) = tokio::sync::mpsc::channel::<String>(16);
     let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
@@ -1798,14 +1914,14 @@ async fn stdio_channels_eof_drain_reports_unknown_for_started_mutating_tool() {
         "method": "tools/call",
         "params": {
             "name": "zalo_download_file",
-            "arguments": { "url": format!("http://127.0.0.1:{}/slow.bin", slow_addr.port()) }
+            "arguments": { "url": "https://cdn.example.invalid/slow.bin" }
         }
     })
     .to_string();
     in_tx.send(req).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), started_rx)
         .await
-        .expect("mutating download reached server")
+        .expect("mutating download reached hook")
         .unwrap();
     drop(in_tx);
 
@@ -1819,7 +1935,7 @@ async fn stdio_channels_eof_drain_reports_unknown_for_started_mutating_tool() {
         .unwrap()
         .contains("Request outcome unknown"));
 
-    srv_handle.abort();
+    rt.set_download_hook(None);
     rt.shutdown();
 }
 
@@ -1838,8 +1954,21 @@ async fn stdio_channels_eof_drain_preserves_completed_batch_member_and_cancels_w
     let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
     let rt_run = Arc::clone(&rt);
     let runner = tokio::spawn(async move {
-        run_mcp_stdio_with_channels(rt_run, in_rx, out_tx, Duration::from_millis(80)).await
+        run_mcp_stdio_with_channels(rt_run, in_rx, out_tx, Duration::from_millis(500)).await
     });
+
+    in_tx
+        .send(json!({ "jsonrpc": "2.0", "id": 0, "method": "ping" }).to_string())
+        .await
+        .unwrap();
+    let ping_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while out_rx.try_recv().is_err() {
+        assert!(
+            tokio::time::Instant::now() < ping_deadline,
+            "timed out waiting for stdio warmup ping reply"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 
     let batch_req = json!([
         {
@@ -1860,7 +1989,7 @@ async fn stdio_channels_eof_drain_preserves_completed_batch_member_and_cancels_w
     ])
     .to_string();
     in_tx.send(batch_req).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     drop(in_tx);
 
     runner.await.unwrap().unwrap();
@@ -1919,5 +2048,741 @@ async fn stdio_channels_rejects_nested_array_batch_element_with_invalid_request(
     assert_eq!(arr[0]["id"], 10);
     assert!(arr[0].get("result").is_some());
     assert_eq!(arr[1]["error"]["code"], -32600);
+    rt.shutdown();
+}
+
+#[test]
+fn resolve_thread_id_typed_returns_type_mismatch_when_opposite_kind_exists() {
+    let mut st = MessageStore::open(":memory:").expect("open in-memory store");
+    st.upsert_thread(&StoredThread {
+        thread_id: "12345".into(),
+        name: "Direct User".into(),
+        is_group: false,
+        last_ts: 1_000,
+        ..Default::default()
+    })
+    .unwrap();
+    st.upsert_thread(&StoredThread {
+        thread_id: "99887".into(),
+        name: "Bare Group".into(),
+        is_group: true,
+        last_ts: 2_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        st.resolve_thread_id_typed("12345", Some(true)).unwrap(),
+        ThreadKeyResolution::TypeMismatch {
+            existing_key: "12345".into(),
+            existing_is_group: false,
+        }
+    );
+    assert_eq!(
+        st.resolve_thread_id_typed("group_12345", Some(true))
+            .unwrap(),
+        ThreadKeyResolution::TypeMismatch {
+            existing_key: "12345".into(),
+            existing_is_group: false,
+        }
+    );
+    assert_eq!(
+        st.resolve_thread_id_typed("99887", Some(false)).unwrap(),
+        ThreadKeyResolution::TypeMismatch {
+            existing_key: "99887".into(),
+            existing_is_group: true,
+        }
+    );
+}
+
+#[test]
+fn resolve_thread_id_typed_matches_uppercase_group_prefix_when_stored() {
+    let mut st = MessageStore::open(":memory:").expect("open in-memory store");
+    st.upsert_thread(&StoredThread {
+        thread_id: "G778899".into(),
+        name: "Uppercase Prefix Group".into(),
+        is_group: true,
+        last_ts: 1_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        st.resolve_thread_id_typed("group_778899", Some(true))
+            .unwrap(),
+        ThreadKeyResolution::Matched("G778899".into())
+    );
+}
+
+#[test]
+fn get_thread_is_group_returns_none_when_is_group_is_null() {
+    let ws = TempWorkspace::new("null-is-group");
+    let db = ws.db_path();
+    let st = MessageStore::open(&db).expect("init schema");
+    let raw_conn = Connection::open(&db).expect("open raw sqlite");
+    raw_conn
+        .execute(
+            "INSERT INTO threads (thread_id, name, is_group, last_ts) VALUES (?1, ?2, NULL, ?3)",
+            rusqlite::params!["u_null", "Legacy Null", 1_000i64],
+        )
+        .unwrap();
+
+    assert_eq!(st.get_thread_is_group("u_null").unwrap(), None);
+}
+
+#[test]
+fn canonical_storage_thread_id_preserves_bare_group_key_when_present() {
+    let mut st = MessageStore::open(":memory:").expect("open in-memory store");
+    st.upsert_thread(&StoredThread {
+        thread_id: "554433".into(),
+        name: "Bare Existing Group".into(),
+        is_group: true,
+        last_ts: 1_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        st.canonical_storage_thread_id("group_554433", true)
+            .unwrap(),
+        "554433"
+    );
+    assert_eq!(
+        st.canonical_storage_thread_id("665544", true).unwrap(),
+        "group_665544"
+    );
+}
+
+#[tokio::test]
+async fn zalo_get_messages_allows_bound_bare_group_id_when_stored_as_group() {
+    let ws = TempWorkspace::new("bound-bare-grp");
+    let db = ws.db_path();
+    {
+        let mut st = MessageStore::open(&db).unwrap();
+        st.upsert_thread(&StoredThread {
+            thread_id: "998877".into(),
+            name: "Group 998877".into(),
+            is_group: true,
+            last_ts: 5_000,
+            ..Default::default()
+        })
+        .unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "m_grp".into(),
+            thread_id: "998877".into(),
+            sender_id: "u9".into(),
+            sender_name: "Linh".into(),
+            text: "Tin nhắn nhóm".into(),
+            msg_type: "chat.text".into(),
+            ts: 5_000,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
+    }
+    let rt = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("998877".into()),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        db,
+    );
+
+    let res = execute_tool(
+        &rt,
+        "zalo_get_messages",
+        &json!({ "thread_id": "998877", "is_group": true }),
+    )
+    .await;
+    assert!(!res.is_error, "expected success, got: {}", res.json_payload);
+    let msgs = res.json_payload["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["msg_id"], "m_grp");
+
+    let mismatch_res = execute_tool(
+        &rt,
+        "zalo_get_messages",
+        &json!({ "thread_id": "998877", "is_group": false }),
+    )
+    .await;
+    assert!(
+        mismatch_res.is_error,
+        "direct call against bare bound group must fail"
+    );
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_get_messages_does_not_leak_direct_messages_when_group_id_collides() {
+    let ws = TempWorkspace::new("msg-type-mismatch");
+    let db = ws.db_path();
+    {
+        let mut st = MessageStore::open(&db).unwrap();
+        st.upsert_thread(&StoredThread {
+            thread_id: "112233".into(),
+            name: "Direct 112233".into(),
+            is_group: false,
+            last_ts: 5_000,
+            ..Default::default()
+        })
+        .unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "m_dir".into(),
+            thread_id: "112233".into(),
+            sender_id: "112233".into(),
+            sender_name: "Nam".into(),
+            text: "Direct msg".into(),
+            msg_type: "chat.text".into(),
+            ts: 5_000,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
+    }
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        db,
+    );
+
+    let res = execute_tool(&rt, "zalo_get_messages", &json!({ "thread_id": "g112233" })).await;
+    assert!(!res.is_error, "unexpected error: {}", res.json_payload);
+    assert_eq!(res.json_payload["count"], 0);
+    assert!(res.json_payload["messages"].as_array().unwrap().is_empty());
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_delete_message_rejects_when_opposite_thread_kind_stored() {
+    let ws = TempWorkspace::new("del-type-mismatch");
+    let db = ws.db_path();
+    {
+        let mut st = MessageStore::open(&db).unwrap();
+        st.upsert_thread(&StoredThread {
+            thread_id: "112233".into(),
+            name: "Direct 112233".into(),
+            is_group: false,
+            last_ts: 5_000,
+            ..Default::default()
+        })
+        .unwrap();
+        st.upsert_message(&StoredMessage {
+            msg_id: "m_dir".into(),
+            thread_id: "112233".into(),
+            sender_id: "112233".into(),
+            sender_name: "Nam".into(),
+            text: "Do not delete across type".into(),
+            msg_type: "chat.text".into(),
+            ts: 5_000,
+            is_outgoing: false,
+            raw_json: "{}".into(),
+        })
+        .unwrap();
+    }
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        db.clone(),
+    );
+
+    let res = execute_tool(
+        &rt,
+        "zalo_delete_message",
+        &json!({ "thread_id": "g112233", "msg_id": "m_dir" }),
+    )
+    .await;
+    assert!(res.is_error, "opposite thread type delete must fail");
+
+    let st = MessageStore::open(&db).unwrap();
+    assert!(
+        st.get_message_by_id("m_dir").unwrap().is_some(),
+        "message row must remain untouched when thread type mismatches"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn request_is_mutating_respects_handler_defaults_and_option_flags_when_checked() {
+    let call = |name: &str, args: Value| {
+        request_is_mutating(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }))
+    };
+
+    assert!(!call("zalo_accounts", json!({})));
+    assert!(!call("zalo_accounts", json!({ "action": "list" })));
+    assert!(call("zalo_accounts", json!({ "action": "switch" })));
+
+    assert!(!call("zalo_configure_autoreply", json!({})));
+    assert!(!call(
+        "zalo_configure_autoreply",
+        json!({ "action": "list" })
+    ));
+    assert!(call("zalo_configure_autoreply", json!({ "action": "add" })));
+    assert!(call(
+        "zalo_configure_autoreply",
+        json!({ "action": "clear" })
+    ));
+
+    assert!(!call("zalo_manage_scheduled", json!({ "action": "list" })));
+    assert!(call("zalo_manage_scheduled", json!({})));
+    assert!(call("zalo_manage_scheduled", json!({ "action": "cancel" })));
+
+    assert!(!call(
+        "zalo_call_record_audio",
+        json!({ "action": "status" })
+    ));
+    assert!(call("zalo_call_record_audio", json!({})));
+    assert!(call("zalo_call_record_audio", json!({ "action": "start" })));
+    assert!(call("zalo_call_record_audio", json!({ "action": "retry" })));
+
+    assert!(!call("zalo_privacy", json!({ "thread_id": "u1" })));
+    assert!(!call(
+        "zalo_privacy",
+        json!({ "thread_id": "u1", "action": "status" })
+    ));
+    assert!(call(
+        "zalo_privacy",
+        json!({ "thread_id": "u1", "action": "on" })
+    ));
+
+    assert!(!call("zalo_get_messages", json!({ "thread_id": "u1" })));
+    assert!(call(
+        "zalo_get_messages",
+        json!({ "thread_id": "u1", "sync_remote": true })
+    ));
+
+    assert!(!call("zalo_call_capture_frame", json!({})));
+    assert!(call(
+        "zalo_call_capture_frame",
+        json!({ "save_to_disk": true })
+    ));
+}
+
+#[tokio::test]
+async fn rest_export_caps_account_export_to_50_threads_and_50_messages_when_unscoped() {
+    let ws = TempWorkspace::new("export-cap");
+    let db = ws.db_path();
+    {
+        let mut st = MessageStore::open(&db).unwrap();
+        for i in 1..=55i64 {
+            let tid = format!("t{i:03}");
+            st.upsert_thread(&StoredThread {
+                thread_id: tid.clone(),
+                name: format!("Thread {i:03}"),
+                is_group: false,
+                last_ts: 1_700_000_000_000 + i * 1000,
+                ..Default::default()
+            })
+            .unwrap();
+            if i < 55 {
+                st.upsert_message(&StoredMessage {
+                    msg_id: format!("seed_{i:03}"),
+                    thread_id: tid.clone(),
+                    sender_id: tid,
+                    sender_name: "Peer".into(),
+                    text: format!("seed {i}"),
+                    msg_type: "chat.text".into(),
+                    ts: 1_700_000_000_000 + i * 1000,
+                    is_outgoing: false,
+                    raw_json: "{}".into(),
+                })
+                .unwrap();
+            }
+        }
+        for j in 1..=55i64 {
+            st.upsert_message(&StoredMessage {
+                msg_id: format!("m_{j:03}"),
+                thread_id: "t055".into(),
+                sender_id: "t055".into(),
+                sender_name: "Newest".into(),
+                text: format!("msg {j}"),
+                msg_type: "chat.text".into(),
+                ts: 1_700_000_100_000 + j * 1000,
+                is_outgoing: false,
+                raw_json: "{}".into(),
+            })
+            .unwrap();
+        }
+    }
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        db,
+    );
+
+    let (status, body) = handle_rest_request_with_runtime(&rt, "GET", "/api/v1/export", "").await;
+    assert_eq!(status, 200);
+    let threads = body["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 50);
+    assert_eq!(threads[0]["id"], "t055");
+    assert_eq!(threads[49]["id"], "t006");
+
+    let msgs = threads[0]["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 50);
+    assert_eq!(msgs[0]["id"], "m_006");
+    assert_eq!(msgs[49]["id"], "m_055");
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn video_frame_cleared_without_call_id_removes_owned_frames_when_published() {
+    let ws = TempWorkspace::new("frame-clr");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(901),
+        key: "call_remote".into(),
+        width: 2,
+        height: 2,
+        rgba: vec![0; 16],
+    });
+    assert!(rt.video_frames.read().unwrap().contains_key("call_remote"));
+
+    rt.ingest_call_event(CallEvent::VideoFrameCleared {
+        call_id: None,
+        key: "call_remote".into(),
+    });
+    assert!(!rt.video_frames.read().unwrap().contains_key("call_remote"));
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn flush_pending_sent_cleanup_suppresses_event_when_session_generation_stale() {
+    let ws = TempWorkspace::new("stale-cleanup");
+    let db = ws.db_path();
+    let item = scheduler::schedule_message(&db, "u1", "An", false, "hi", 100, 10).unwrap();
+    scheduler::claim_next_due_scheduled_message_scoped(&db, 200, "mcp-test", |_| true)
+        .unwrap()
+        .unwrap();
+
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        db.clone(),
+    );
+    let mut sub = rt.events.subscribe();
+    let stale_gen = rt.current_session_gen().saturating_add(99);
+    rt.enqueue_pending_sent_cleanup_for_test(stale_gen, db.clone(), item.id, "u1".into())
+        .await;
+
+    rt.flush_pending_sent_cleanup().await;
+
+    assert!(
+        sub.try_recv().is_err(),
+        "stale session generation cleanup must not publish scheduled_updated"
+    );
+    assert!(scheduler::list_pending_scheduled(&db, None)
+        .unwrap()
+        .is_empty());
+    rt.shutdown();
+}
+
+#[test]
+fn resolve_db_for_uin_with_fallback_only_falls_back_when_enabled() {
+    assert_eq!(resolve_db_for_uin_with_fallback("", "", false), None);
+    assert!(resolve_db_for_uin_with_fallback("", "", true).is_some());
+    assert!(resolve_db_for_uin_with_fallback("1234", "", false).is_some());
+    assert_eq!(
+        resolve_db_for_uin_with_fallback("1234", "/tmp/explicit.db", false),
+        Some("/tmp/explicit.db".into())
+    );
+    assert_eq!(
+        resolve_db_for_uin_with_fallback("", "/tmp/explicit.db", false),
+        Some("/tmp/explicit.db".into())
+    );
+}
+
+#[test]
+fn recover_aged_foreign_sending_messages_reclaims_aged_while_protecting_fresh() {
+    let ws = TempWorkspace::new("sched-aged-foreign");
+    let db = ws.db_path();
+    let aged_foreign =
+        scheduler::schedule_message(&db, "u1", "U1", false, "aged", 100, 10).unwrap();
+    let fresh_foreign =
+        scheduler::schedule_message(&db, "u1", "U1", false, "fresh", 100, 10).unwrap();
+    let aged_own = scheduler::schedule_message(&db, "u1", "U1", false, "own", 100, 10).unwrap();
+
+    let c1 = scheduler::claim_next_due_scheduled_message_scoped(&db, 200, "foreign-a", |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c1.id, aged_foreign.id);
+    let c2 = scheduler::claim_next_due_scheduled_message_scoped(&db, 950, "foreign-b", |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c2.id, fresh_foreign.id);
+    let c3 = scheduler::claim_next_due_scheduled_message_scoped(&db, 200, "self-worker", |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c3.id, aged_own.id);
+
+    let recovered =
+        scheduler::recover_aged_foreign_sending_messages(&db, "self-worker", 700).unwrap();
+    assert_eq!(recovered, 1);
+
+    let conn = Connection::open(&db).unwrap();
+    let status_of = |id: i64| -> String {
+        conn.query_row(
+            "SELECT status FROM scheduled_messages WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(status_of(aged_foreign.id), "failed");
+    assert_eq!(status_of(fresh_foreign.id), "sending");
+    assert_eq!(status_of(aged_own.id), "sending");
+}
+
+#[test]
+fn headless_frame_slot_preserves_pending_clear_when_frame_arrives_before_drain() {
+    let frames: HeadlessFrameMap =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (dummy_tx, _dummy_rx) = std::sync::mpsc::channel();
+    let tx_base = GuiTx::headless_with_frames(dummy_tx, Arc::clone(&frames), Arc::clone(&notify));
+
+    tx_base
+        .with_call_id(101)
+        .send(GuiEvent::StickerImageFailed {
+            key: "call_partner".into(),
+            permanent: true,
+        })
+        .unwrap();
+    tx_base
+        .with_call_id(101)
+        .send(GuiEvent::StickerImageReady {
+            key: "call_partner".into(),
+            image: ColorImage::new([1, 1], Color32::WHITE),
+        })
+        .unwrap();
+
+    {
+        let guard = frames.lock().unwrap();
+        let slot = guard.get("call_partner").expect("slot created");
+        assert_eq!(slot.pending_clear, Some(Some(101)));
+        assert_eq!(
+            slot.latest_frame.as_ref().map(|(cid, _)| *cid),
+            Some(Some(101))
+        );
+    }
+
+    tx_base
+        .with_call_id(202)
+        .send(GuiEvent::StickerImageFailed {
+            key: "call_partner".into(),
+            permanent: true,
+        })
+        .unwrap();
+    let guard = frames.lock().unwrap();
+    let slot = guard.get("call_partner").unwrap();
+    assert_eq!(slot.pending_clear, Some(None));
+    assert!(slot.latest_frame.is_none());
+}
+
+#[tokio::test]
+async fn call_bridge_answer_rejects_outbound_call_when_is_caller_true() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("answer-outbound");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(5001, "u1", true, false, false, true, false)
+        .await;
+    let res = rt.call_bridge.answer_call_for_ack(5001, true, false).await;
+    assert!(res.is_err(), "outbound call must reject AnswerCall");
+
+    rt.call_bridge.clear_active_call_for_test().await;
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn call_bridge_set_media_state_merges_partial_flags_when_toggled_separately() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("media-merge");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(5002, "u1", false, true, false, true, true)
+        .await;
+
+    let first = rt
+        .call_bridge
+        .set_media_state_for_ack(Some(5002), Some(false), None)
+        .await
+        .unwrap();
+    assert_eq!(first, Some((false, true)));
+
+    let second = rt
+        .call_bridge
+        .set_media_state_for_ack(Some(5002), None, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(second, Some((false, false)));
+
+    rt.call_bridge.clear_active_call_for_test().await;
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_record_audio_start_rejects_when_no_active_call() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("rec-no-call");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    rt.call_bridge.clear_active_call_for_test().await;
+
+    let res = execute_tool(&rt, "zalo_call_record_audio", &json!({ "action": "start" })).await;
+    assert!(res.is_error, "start without active call must reject");
+    assert!(!media::call_audio_recording_status().0);
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_record_audio_retry_recovers_failed_export_after_call_teardown() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("rec-retry-teardown");
+    let ro_path = ws.dir.join("readonly_probe.bin");
+    std::fs::write(&ro_path, b"probe").unwrap();
+
+    media::set_active_media_call_owner(Some(6001), 701);
+    media::start_call_audio_recording_for_call(6001, Some("u1".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(701, &[0.25f32; 1600]);
+    let mut ro_file = std::fs::File::open(&ro_path).unwrap();
+    assert!(
+        media::write_call_audio_recording_to_file_for_call_with_meta(
+            Some(6001),
+            Some("u1".into()),
+            false,
+            &mut ro_file,
+            &ro_path,
+            true,
+            true,
+        )
+        .is_err()
+    );
+
+    media::reset_call_audio_buffers();
+
+    let rt = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("u1".into()),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    let res = execute_tool(
+        &rt,
+        "zalo_call_record_audio",
+        &json!({ "action": "retry", "call_id": 6001, "file_name": "recovered_6001.wav" }),
+    )
+    .await;
+    assert!(!res.is_error, "retry failed: {}", res.json_payload);
+    assert_eq!(res.json_payload["action"], "retry");
+    assert_eq!(res.json_payload["call_id"], 6001);
+    let saved = PathBuf::from(res.json_payload["file"]["path"].as_str().unwrap());
+    assert!(std::fs::read(&saved).unwrap().starts_with(b"RIFF"));
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_record_audio_status_hides_other_thread_failed_exports_when_scoped() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("rec-status-scope");
+    let ro_path = ws.dir.join("readonly_probe.bin");
+    std::fs::write(&ro_path, b"probe").unwrap();
+
+    for (cid, tid, gen) in [(6101i64, "u1", 801u64), (6102i64, "u2", 802u64)] {
+        media::set_active_media_call_owner(Some(cid), gen);
+        media::start_call_audio_recording_for_call(cid, Some(tid.into()), false).unwrap();
+        media::push_rx_audio_tap_samples_for_gen(gen, &[0.2f32; 800]);
+        let mut ro_file = std::fs::File::open(&ro_path).unwrap();
+        assert!(
+            media::write_call_audio_recording_to_file_for_call_with_meta(
+                Some(cid),
+                Some(tid.into()),
+                false,
+                &mut ro_file,
+                &ro_path,
+                true,
+                true,
+            )
+            .is_err()
+        );
+    }
+    media::reset_call_audio_buffers();
+
+    let rt = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("u1".into()),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    let res = execute_tool(
+        &rt,
+        "zalo_call_record_audio",
+        &json!({ "action": "status" }),
+    )
+    .await;
+    assert!(!res.is_error, "status err: {}", res.json_payload);
+    let exports = res.json_payload["failed_exports"].as_array().unwrap();
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0]["call_id"], 6101);
+    assert!(res.json_payload.get("global_failed_exports_ms").is_none());
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
     rt.shutdown();
 }
