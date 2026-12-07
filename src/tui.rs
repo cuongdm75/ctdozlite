@@ -327,6 +327,7 @@ enum BgEvent {
     PollDone {
         threads: Vec<Thread>,
         state: chat::PollState,
+        persist_warning: Option<String>,
     },
     PollFailed(String),
     ThreadsRefreshed(Vec<Thread>),
@@ -975,9 +976,16 @@ impl<'a> TuiApp<'a> {
         let mut threads = self.threads.clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
-            match chat::poll_new_messages(&session, &mut state, &mut threads).await {
-                Ok(()) => {
-                    let _ = tx.send(BgEvent::PollDone { threads, state });
+            match chat::poll_new_messages_with_warning(&session, &mut state, &mut threads).await {
+                Ok(persist_warning) => {
+                    if let Some(ref warn) = persist_warning {
+                        logger::log_error("tui::poll_new_messages_sqlite", warn);
+                    }
+                    let _ = tx.send(BgEvent::PollDone {
+                        threads,
+                        state,
+                        persist_warning,
+                    });
                 }
                 Err(e) => {
                     logger::log_error("tui::poll_new_messages", &e.to_string());
@@ -2812,10 +2820,18 @@ impl<'a> TuiApp<'a> {
     fn check_background_events(&mut self) {
         while let Ok(event) = self.bg_rx.try_recv() {
             match event {
-                BgEvent::PollDone { threads, state } => {
+                BgEvent::PollDone {
+                    threads,
+                    state,
+                    persist_warning,
+                } => {
                     self.poll_inflight = false;
                     let changed = self.apply_polled(threads, state);
-                    self.status = format!("Cập nhật {}", crate::ui::clock());
+                    if let Some(warn) = persist_warning {
+                        self.status = format!("Đã nhận tin mới nhưng chưa lưu được SQLite: {warn}");
+                    } else {
+                        self.status = format!("Cập nhật {}", crate::ui::clock());
+                    }
                     if changed {
                         self.save_threads_cache_prod();
                         self.persist_async();

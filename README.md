@@ -70,6 +70,8 @@ Tải gói dựng sẵn mới nhất tại **[GitHub Releases](https://github.co
 | `ctdozlite --tui --qr` | Mở giao diện Terminal (TUI) kèm mã QR đăng nhập |
 | `ctdozlite --data-dir <PATH> --gui` | Chỉ định thư mục riêng lưu session, DB, media & cache |
 | `ctdozlite --gui --dev` | Bật thêm khay chẩn đoán mạng (Dev Inspector) |
+| `ctdozlite --mcp [--thread <ID>]` | Khởi chạy **MCP Server** (stdio JSON-RPC 2.0) với 32 tools đầy đủ cho Claude Desktop / Cursor / AI Agent |
+| `ctdozlite --api-port 17890 --api-only` | Chạy headless Streamable HTTP (`/mcp`), SSE & REST API cục bộ (yêu cầu `CTDOZLITE_API_TOKEN`) |
 | `ctdozlite --logout` | Đăng xuất và xóa phiên lưu cục bộ |
 
 <details>
@@ -108,6 +110,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | :--- | :--- |
 | [Tính năng & giới hạn](docs/TINH_NANG.md) | Trạng thái hoạt động thực tế của từng tính năng |
 | [Hướng dẫn cài đặt](docs/CAI_DAT.md) · [Sử dụng](docs/HUONG_DAN_SU_DUNG.md) | Cài đặt đa nền tảng, kiểm tra SHA-256, phím tắt & cờ CLI |
+| [MCP Server & REST API](docs/MCP_SERVER.md) | Cấu hình AI Agent (Claude Desktop / Cursor), 32 MCP tools, Streamable HTTP/SSE & Guardrails |
 | [Kiến trúc hệ thống](docs/KIEN_TRUC_HE_THONG.md) · [Giao thức](docs/GIAO_THUC_ZALO.md) | Thiết kế UI/Worker, SQLite WAL, `ParamCipher v2` & `signkey` |
 | [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md) · [Cầu nối Telegram](docs/CAU_TELEGRAM_ZALO.md) | Bảng mã lỗi Zalo thường gặp & thiết lập đồng bộ Telegram |
 | [AGENTS.md](AGENTS.md) · [SESSION_SECURITY.md](SESSION_SECURITY.md) | Quy chuẩn bảo mật, đóng góp mã nguồn & cổng kiểm tra tự động |
@@ -121,7 +124,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 | **TIPC1110** | [@TIPC1110](https://github.com/TIPC1110) | Kiến trúc lõi, VoIP engine, `egui` shell, Danh bạ/Nhật ký, App Lock, Quản lý dữ liệu 3 tầng & phát hành |
 | **Đỗ Trung Thành** | [@thanhdo1110](https://github.com/thanhdo1110) | GUI modular, Atom One Dark, MCP/REST API, Hẹn giờ tin nhắn, Auto-Updater & xử lý 25+ Issues |
 | **Thuong Tin** | [@thuongtin](https://github.com/thuongtin) | 10 PRs: `--data-dir`, macOS helpers, atomic session, media cache, updater, định danh tin nhắn & trích dẫn |
-| **Đỗ Mạnh Cường** | [@cuongdm75](https://github.com/cuongdm75) | Chọn thư mục tải native, tùy chỉnh UI, trả lời trích dẫn, chuyển tiếp tin nhắn & bảo toàn link card |
+| **Đinh Mạnh Cường** | [@cuongdm75](https://github.com/cuongdm75) | Chọn thư mục tải native, tùy chỉnh UI, trả lời trích dẫn, chuyển tiếp tin nhắn & bảo toàn link card |
 | **Trần Đức Thịnh** | [@Fin12n](https://github.com/Fin12n) | Thiết kế lại thẻ tập tin, phát video trực tiếp, cải tiến UI/UX & giải mã Sync V2 protobuf |
 | **hoanglong149** | [@hoanglong149](https://github.com/hoanglong149) | Wasmtime Sync V2, chống thu hồi, tối ưu CPU/RAM, TUI + LLM Agent & cầu nối Telegram ↔ Zalo |
 | **ngxccc · TraiNguyenVan · ducseul · gr219 · GrootTheDeveloper · minhngoc2512 · Leoaxo098 · ziq3 · NamGTitm** | Cộng đồng GitHub | Tiêu chuẩn kỹ thuật, bộ gõ tiếng Việt Linux IME, đa tài khoản, album đa tệp, SQLite virtualization, Linux/Windows Tray, Twemoji, Polls & chẩn đoán đồng bộ |

@@ -1679,7 +1679,12 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
     );
 }
 
-pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
+pub(super) fn spawn_session_worker(
+    session: Session,
+    gui_tx: GuiTx,
+    egui_ctx: egui::Context,
+    app_locked_shared: Arc<std::sync::atomic::AtomicBool>,
+) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
     #[cfg(windows)]
@@ -2040,11 +2045,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     if let Ok(port) = port_str.parse::<u16>() {
                         if port > 0 {
                             let s_api = session.clone();
+                            let lock_flag = Arc::clone(&app_locked_shared);
                             tokio::spawn(async move {
-                                let _ = crate::api_mcp::run_local_http_server(
+                                let _ = crate::api_mcp::run_local_http_server_with_app_lock(
                                     s_api,
                                     port,
                                     String::new(),
+                                    Some(lock_flag),
                                 )
                                 .await;
                             });
@@ -2058,7 +2065,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     tokio::spawn(async move {
                         let mut tick = tokio::time::interval(Duration::from_secs(2));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        let mut recovered_dbs = std::collections::HashSet::<String>::new();
+                        let mut last_recovery = std::collections::HashMap::<String, i64>::new();
                         loop {
                             tick.tick().await;
                             let cur_uin = crate::account_manager::active_uin();
@@ -2066,15 +2073,47 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
-                            if recovered_dbs.insert(db_path.clone())
-                                && crate::scheduler::recover_stale_sending_messages(&db_path)
-                                    .unwrap_or(0)
-                                    > 0
-                            {
+                            let now_ts = crate::login::unix_now();
+                            let recovered_count = match last_recovery.get(&db_path).copied() {
+                                None => {
+                                    let db_for_rec = db_path.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::scheduler::recover_stale_sending_messages(&db_for_rec)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(n)) => {
+                                            last_recovery.insert(db_path.clone(), now_ts);
+                                            n
+                                        }
+                                        _ => 0,
+                                    }
+                                }
+                                Some(last_ts) if now_ts - last_ts >= 30 => {
+                                    let db_for_rec = db_path.clone();
+                                    let cutoff = now_ts - crate::scheduler::FOREIGN_STALE_CLAIM_SECS;
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::scheduler::recover_aged_foreign_sending_messages(
+                                            &db_for_rec,
+                                            "gui",
+                                            cutoff,
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(n)) => {
+                                            last_recovery.insert(db_path.clone(), now_ts);
+                                            n
+                                        }
+                                        _ => 0,
+                                    }
+                                }
+                                Some(_) => 0,
+                            };
+                            if recovered_count > 0 {
                                 let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
                                 ctx_sched.request_repaint();
                             }
-                            let now_ts = crate::login::unix_now() as i64;
                             let due = crate::scheduler::claim_due_scheduled_messages(
                                 &db_path,
                                 now_ts,
@@ -2086,9 +2125,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let s = s_sched.lock().await.clone();
                             if s.login.is_none() || !session_matches_active(&s) {
                                 for item in due {
-                                    let _ = crate::scheduler::mark_scheduled_failed(
+                                    let _ = crate::scheduler::mark_scheduled_failed_for_owner(
                                         &db_path,
                                         item.id,
+                                        "gui",
                                         "Chưa đăng nhập phiên Zalo",
                                     );
                                 }
@@ -2098,25 +2138,51 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                             for item in due {
                                 let client_id = crate::chat::next_client_message_id();
-                                let send_res = if item.is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, client_id)
+                                let send_fut = async {
+                                    if item.is_group {
+                                        crate::chat::send_group_message_with_client_id(
+                                            &s,
+                                            &item.thread_id,
+                                            &item.text,
+                                            client_id,
+                                        )
                                         .await
-                                } else {
-                                    crate::chat::send_message_with_client_id(&s, &item.thread_id, &item.text, client_id).await
+                                    } else {
+                                        crate::chat::send_message_with_client_id(
+                                            &s,
+                                            &item.thread_id,
+                                            &item.text,
+                                            client_id,
+                                        )
+                                        .await
+                                    }
+                                };
+                                let send_res = match tokio::time::timeout(
+                                    Duration::from_secs(crate::scheduler::SCHEDULED_SEND_TIMEOUT_SECS),
+                                    send_fut,
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => Err(anyhow::anyhow!(
+                                        "Quá thời gian gửi tin nhắn hẹn giờ"
+                                    )),
                                 };
                                 match send_res {
                                     Ok(resp) => {
                                         if let Some(code) = resp_error_code(&resp) {
-                                            let _ = crate::scheduler::mark_scheduled_failed(
+                                            let _ = crate::scheduler::mark_scheduled_failed_for_owner(
                                                 &db_path,
                                                 item.id,
+                                                "gui",
                                                 &format!("Mã lỗi Zalo {code}"),
                                             );
                                         } else {
                                             let msg_id = extract_msg_id(&resp);
-                                            let _ = crate::scheduler::mark_scheduled_sent(
+                                            let _ = crate::scheduler::mark_scheduled_sent_for_owner(
                                                 &db_path,
                                                 item.id,
+                                                "gui",
                                             );
                                             let _ = gui_tx_sched.send(GuiEvent::MessageSent {
                                                 client_message_id: client_id.to_string(),
@@ -2127,9 +2193,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = crate::scheduler::mark_scheduled_failed(
+                                        let _ = crate::scheduler::mark_scheduled_failed_for_owner(
                                             &db_path,
                                             item.id,
+                                            "gui",
                                             &e.to_string(),
                                         );
                                     }
@@ -4324,15 +4391,68 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         &mut updated_threads,
                                         crate::store::MessageStore::PRELOAD_MSGS,
                                     );
-                                    for synced in synced_threads {
-                                        if let Some(existing) =
-                                            updated_threads.iter_mut().find(|x| x.id == synced.id)
+                                    fn group_digits(raw: &str) -> &str {
+                                        let trimmed = raw.trim();
+                                        if let Some(rest) = trimmed.strip_prefix("group_") {
+                                            rest
+                                        } else if (trimmed.starts_with('g')
+                                            || trimmed.starts_with('G'))
+                                            && trimmed.len() > 1
+                                            && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
                                         {
-                                            crate::chat::merge_thread_into(existing, synced, false);
+                                            &trimmed[1..]
                                         } else {
-                                            updated_threads.push(synced);
+                                            trimmed
                                         }
                                     }
+                                    let same_thread =
+                                        |a: &crate::chat::Thread, b: &crate::chat::Thread| -> bool {
+                                            if a.is_group != b.is_group {
+                                                return false;
+                                            }
+                                            if a.is_group {
+                                                let ka = group_digits(&a.id);
+                                                let kb = group_digits(&b.id);
+                                                !ka.is_empty() && ka == kb
+                                            } else {
+                                                a.id == b.id
+                                            }
+                                        };
+                                    let mut reconciled: Vec<crate::chat::Thread> =
+                                        Vec::with_capacity(
+                                            updated_threads.len() + synced_threads.len(),
+                                        );
+                                    for t in updated_threads {
+                                        if let Some(existing) =
+                                            reconciled.iter_mut().find(|x| same_thread(x, &t))
+                                        {
+                                            let keep_incoming_id = existing.id.starts_with("group_")
+                                                && !t.id.starts_with("group_");
+                                            crate::chat::merge_thread_into(
+                                                existing,
+                                                t,
+                                                keep_incoming_id,
+                                            );
+                                        } else {
+                                            reconciled.push(t);
+                                        }
+                                    }
+                                    for synced in synced_threads {
+                                        if let Some(existing) =
+                                            reconciled.iter_mut().find(|x| same_thread(x, &synced))
+                                        {
+                                            let adopt_synced_id = existing.id.starts_with("group_")
+                                                && !synced.id.starts_with("group_");
+                                            crate::chat::merge_thread_into(
+                                                existing,
+                                                synced,
+                                                adopt_synced_id,
+                                            );
+                                        } else {
+                                            reconciled.push(synced);
+                                        }
+                                    }
+                                    let updated_threads = reconciled;
                                     crate::chat::save_threads_cache_for(&uin_cache, &updated_threads);
                                     updated_threads
                                 })
@@ -4476,28 +4596,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let db_path_read = db_path.clone();
                                         let req_is_group = current_req.is_group;
                                         let db_join = tokio::task::spawn_blocking(move || {
-                                            let mut thread = Thread {
-                                                presentation: Default::default(),
-                                                unread: Default::default(),
-                                                id: gid_db.clone(),
-                                                name: String::new(),
-                                                preview: String::new(),
-                                                time: String::new(),
-                                                avatar: None,
-                                                is_group: req_is_group && !is_send2me,
-                                                messages: Vec::new(),
-                                                vanish: None,
-                                            };
                                             let store =
                                                 crate::store::MessageStore::open(&db_path_read)
                                                     .map_err(|e| e.to_string())?;
-                                            let raw_rows = store
-                                                .hydrate_single_thread(&mut thread, load_limit)
-                                                .map_err(|e| e.to_string())?;
-                                            let oldest = store.oldest_msg_id(&gid_db);
-                                            Ok::<(Thread, usize, Option<String>), String>((
-                                                thread, raw_rows, oldest,
-                                            ))
+                                            store
+                                                .hydrate_gui_thread_by_key(
+                                                    &gid_db,
+                                                    req_is_group && !is_send2me,
+                                                    load_limit,
+                                                )
+                                                .map_err(|e| e.to_string())
                                         })
                                         .await;
 
@@ -4969,6 +5077,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     let mut store =
                                                         crate::store::MessageStore::open(
                                                             &db_path_write,
+                                                        )
+                                                        .map_err(|e| e.to_string())?;
+                                                    let mut snapshot = snapshot;
+                                                    snapshot.id = store
+                                                        .canonical_storage_thread_id(
+                                                            &snapshot.id,
+                                                            snapshot.is_group,
                                                         )
                                                         .map_err(|e| e.to_string())?;
                                                     crate::store::persist_received_messages(

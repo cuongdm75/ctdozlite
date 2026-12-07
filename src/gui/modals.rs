@@ -6656,9 +6656,21 @@ impl ZaloGuiApp {
             }
         }
         if let Some(id) = action_cancel {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, id);
+            let cancel_res = crate::scheduler::cancel_scheduled_message_detailed(&sched_db, id);
             self.refresh_scheduled_items();
-            self.show_toast("Đã hủy tin nhắn hẹn giờ");
+            match cancel_res {
+                Ok(crate::scheduler::CancelScheduledOutcome::Cancelled(_)) => {
+                    self.show_toast("Đã hủy tin nhắn hẹn giờ")
+                }
+                Ok(crate::scheduler::CancelScheduledOutcome::AlreadyInFlightOrSent) => {
+                    self.show_toast("⚠️ Tin nhắn hẹn giờ đang được gửi hoặc đã gửi, không thể hủy")
+                }
+                Ok(
+                    crate::scheduler::CancelScheduledOutcome::NotFound
+                    | crate::scheduler::CancelScheduledOutcome::Disallowed(_),
+                ) => self.show_toast("ℹ️ Tin nhắn hẹn giờ không còn trong hàng chờ"),
+                Err(e) => self.show_toast(format!("⚠️ Lỗi hủy tin nhắn hẹn giờ: {e}")),
+            }
         }
         if let Some(item) = action_edit {
             self.input_message = item.text;
@@ -6666,16 +6678,28 @@ impl ZaloGuiApp {
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
+            let cancel_res =
+                crate::scheduler::cancel_scheduled_message_detailed(&sched_db, item.id);
             self.refresh_scheduled_items();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SendMessage {
-                    to_id: item.thread_id,
-                    text: item.text,
-                    is_group: item.is_group,
-                });
+            match cancel_res {
+                Ok(crate::scheduler::CancelScheduledOutcome::Cancelled(_)) => {
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::SendMessage {
+                            to_id: item.thread_id,
+                            text: item.text,
+                            is_group: item.is_group,
+                        });
+                    }
+                    self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
+                }
+                Ok(crate::scheduler::CancelScheduledOutcome::AlreadyInFlightOrSent) => self
+                    .show_toast("⚠️ Tin nhắn hẹn giờ đang được gửi hoặc đã gửi, không gửi trùng"),
+                Ok(
+                    crate::scheduler::CancelScheduledOutcome::NotFound
+                    | crate::scheduler::CancelScheduledOutcome::Disallowed(_),
+                ) => self.show_toast("ℹ️ Tin nhắn hẹn giờ không còn trong hàng chờ"),
+                Err(e) => self.show_toast(format!("⚠️ Lỗi hủy tin nhắn hẹn giờ: {e}")),
             }
-            self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
         }
         if !open {
             self.schedule_modal_open = false;

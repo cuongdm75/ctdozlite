@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -2387,6 +2388,8 @@ pub struct ZaloGuiApp {
     pub(super) app_lock_config: crate::app_lock::AppLockConfig,
     /// Whether the lock screen gate currently hides workspace and login content.
     pub(super) app_locked: bool,
+    /// Shared lock-state mirror observed by the optional GUI HTTP/MCP server (`--api-port`).
+    pub(super) app_locked_shared: Arc<std::sync::atomic::AtomicBool>,
     /// Ephemeral UI state for passcode entry, activity tracking, and settings drafts.
     pub(super) app_lock_ui: AppLockUiState,
     pub(super) unlocked_hidden_threads: HashSet<String>,
@@ -2837,6 +2840,7 @@ impl ZaloGuiApp {
             win_resize_drag: None,
             app_lock_config,
             app_locked: start_locked,
+            app_locked_shared: Arc::new(std::sync::atomic::AtomicBool::new(start_locked)),
             app_lock_ui: AppLockUiState {
                 focus_requested: start_locked,
                 corrupted_config: corrupted,
@@ -2867,7 +2871,12 @@ impl ZaloGuiApp {
         };
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
-        spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
+        spawn_session_worker(
+            session,
+            gui_tx,
+            cc.egui_ctx.clone(),
+            Arc::clone(&app.app_locked_shared),
+        );
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
         if let Some(wtx) = WORKER_TX.get() {
@@ -3891,9 +3900,16 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Update `app_locked` together with the atomic mirror read by `--api-port`.
+    pub(super) fn set_app_locked(&mut self, locked: bool) {
+        self.app_locked = locked;
+        self.app_locked_shared
+            .store(locked, std::sync::atomic::Ordering::Release);
+    }
+
     /// Activate the application lock screen and close transient modals, popovers, and viewers.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
-        self.app_locked = true;
+        self.set_app_locked(true);
         self.incoming_popup = None;
         self.toast_notice = None;
         self.toast_reveal_path = None;
@@ -7012,7 +7028,7 @@ impl ZaloGuiApp {
                     self.has_saved_credentials_cached = false;
                     self.active_call = None;
                     self.app_lock_config = crate::app_lock::AppLockConfig::default();
-                    self.app_locked = false;
+                    self.set_app_locked(false);
                     let now_ui = ctx.input(|i| i.time);
                     self.app_lock_ui = AppLockUiState {
                         last_activity_ui_time: now_ui,
@@ -7113,6 +7129,8 @@ impl eframe::App for ZaloGuiApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_frame(ctx, frame);
+        self.app_locked_shared
+            .store(self.app_locked, std::sync::atomic::Ordering::Release);
         if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
             self.color_emoji.paint(ctx);
         }

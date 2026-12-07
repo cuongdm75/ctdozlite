@@ -56,6 +56,26 @@ pub const OSM_VIEW_BASE: &str = "https://www.openstreetmap.org";
 /// Base URL for Google Maps web viewer links.
 pub const GOOGLE_MAPS_BASE: &str = "https://www.google.com/maps";
 
+/// Base chat web origin for Referer and Origin headers on authenticated Zalo fetches.
+pub const CHAT_WEB_ORIGIN: &str = "https://chat.zalo.me";
+
+/// Base chat web Referer URL on authenticated Zalo fetches.
+pub const CHAT_WEB_REFERER: &str = "https://chat.zalo.me/";
+
+/// Trusted root domain suffixes that may receive Zalo session cookies and Referer/Origin headers.
+pub const ZALO_TRUSTED_HOST_SUFFIXES: &[&str] = &["zalo.me", "zaloapp.com"];
+
+/// Return `true` when `host` is a trusted Zalo domain (`zalo.me`, `zaloapp.com`, or subdomain).
+pub fn is_zalo_trusted_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    ZALO_TRUSTED_HOST_SUFFIXES.iter().any(|suffix| {
+        clean == *suffix || clean.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+    })
+}
+
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {
     SERVICE_MAP_V3

@@ -659,19 +659,10 @@ pub fn redact_proxy_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
-    let mut default_headers = HeaderMap::new();
-    default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
-    default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
-    let mut builder = Client::builder()
-        .cookie_provider(Arc::clone(jar))
-        .default_headers(default_headers)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(35))
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
-        );
+fn apply_proxy_to_builder(
+    mut builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::ClientBuilder> {
     if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(norm) = normalize_proxy_url(raw_proxy)? {
             let mut proxy = reqwest::Proxy::all(&norm)?;
@@ -685,6 +676,23 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
             builder = builder.proxy(proxy);
         }
     }
+    Ok(builder)
+}
+
+fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
+    default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
+    let builder = Client::builder()
+        .cookie_provider(Arc::clone(jar))
+        .default_headers(default_headers)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(35))
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
+        );
+    let builder = apply_proxy_to_builder(builder, proxy_url)?;
     Ok(builder.build()?)
 }
 
@@ -817,6 +825,46 @@ impl Session {
             self.set_zpw_sek(sek);
         }
         Ok(norm)
+    }
+
+    /// Build an isolated HTTP client for attachment downloads (`redirect::Policy::none()`),
+    /// attaching Zalo cookies and `Referer`/`Origin` headers only when `include_zalo_auth` is
+    /// `true`, and pinning resolved socket addresses when `resolve_pin` is provided.
+    ///
+    /// # Errors
+    /// Returns an error if proxy configuration or `reqwest::Client` construction fails.
+    pub fn build_safe_download_client(
+        &self,
+        include_zalo_auth: bool,
+        resolve_pin: Option<(&str, &[std::net::SocketAddr])>,
+    ) -> Result<Client> {
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                 (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
+            );
+        if include_zalo_auth {
+            let mut default_headers = HeaderMap::new();
+            default_headers.insert(
+                REFERER,
+                HeaderValue::from_static(crate::endpoints::CHAT_WEB_REFERER),
+            );
+            default_headers.insert(
+                ORIGIN,
+                HeaderValue::from_static(crate::endpoints::CHAT_WEB_ORIGIN),
+            );
+            builder = builder
+                .cookie_provider(Arc::clone(&self.jar))
+                .default_headers(default_headers);
+        }
+        if let Some((host, addrs)) = resolve_pin {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let builder = apply_proxy_to_builder(builder, self.proxy_url.as_deref())?;
+        Ok(builder.build()?)
     }
 
     /// Extract active `zpw_sek` from `self.zpw_sek`, `self.login`, or cookies captured in `self.jar`

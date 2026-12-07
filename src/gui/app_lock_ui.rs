@@ -2023,7 +2023,7 @@ impl ZaloGuiApp {
             self.app_lock_ui.unlock_input.clear();
             match outcome {
                 VerifyOutcome::Unlocked => {
-                    self.app_locked = false;
+                    self.set_app_locked(false);
                     self.app_lock_ui.unlock_error = None;
                     self.app_lock_ui.corrupted_config = false;
                     self.app_lock_ui.confirm_forgot_open = false;

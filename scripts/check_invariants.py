@@ -41,7 +41,13 @@ UI_THREAD_FILES = [
 
 STRICT_NON_GUI_MODULES = [
     ROOT / "src/account_manager.rs",
-    ROOT / "src/api_mcp.rs",
+    ROOT / "src/api_mcp/mod.rs",
+    ROOT / "src/api_mcp/config.rs",
+    ROOT / "src/api_mcp/events.rs",
+    ROOT / "src/api_mcp/protocol.rs",
+    ROOT / "src/api_mcp/runtime.rs",
+    ROOT / "src/api_mcp/tools.rs",
+    ROOT / "src/api_mcp/transport.rs",
     ROOT / "src/app_lock.rs",
     ROOT / "src/chat.rs",
     ROOT / "src/crypto.rs",
