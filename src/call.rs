@@ -12,8 +12,9 @@
 //!   - Forwards incoming VoIP control events (`act_type == "voip"`) from `lp_control` (`queueIds: [4, 5]`)
 //!     to `ZaloCall.exe` via `{ "type": "control", "data": event }`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use aes::Aes128;
@@ -22,7 +23,7 @@ use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvI
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::chat::QueueCursor;
 use crate::gui::GuiEvent;
@@ -1201,16 +1202,27 @@ impl Drop for GroupMemberLeg {
     }
 }
 
+static CALL_AUDIO_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_call_audio_gen() -> u64 {
+    CALL_AUDIO_GEN_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 struct PureRustCallState {
     call_id: i64,
+    dial_id: Option<u64>,
+    audio_gen: u64,
     thread_id: String,
     partner_id: String,
     partner_name: String,
     is_video: bool,
+    mic_enabled: bool,
     cam_enabled: bool,
     is_group: bool,
+    is_native_group: bool,
     is_caller: bool,
     is_connected: bool,
+    answer_in_progress: bool,
     started_at: std::time::Instant,
     sess_id: String,
     rtp_ip: String,
@@ -1247,6 +1259,7 @@ impl PureRustCallState {
         if idx >= self.extra_legs.len() {
             return;
         }
+        let old_cid = self.call_id;
         let leg = &mut self.extra_legs[idx];
         std::mem::swap(&mut self.call_id, &mut leg.call_id);
         std::mem::swap(&mut self.partner_id, &mut leg.partner_id);
@@ -1263,6 +1276,9 @@ impl PureRustCallState {
         std::mem::swap(&mut self.udp_rtcp_sock, &mut leg.udp_rtcp_sock);
         std::mem::swap(&mut self.keepalive_abort, &mut leg.keepalive_abort);
         std::mem::swap(&mut self.media, &mut leg.media);
+        if self.audio_gen != 0 && self.call_id != old_cid {
+            crate::media::rebind_active_media_call_id(old_cid, self.call_id, self.audio_gen);
+        }
     }
 }
 
@@ -1270,6 +1286,115 @@ impl Drop for PureRustCallState {
     fn drop(&mut self) {
         if let Some(tx) = self.keepalive_abort.take() {
             let _ = tx.send(true);
+        }
+        if self.audio_gen != 0 {
+            crate::media::reset_call_audio_buffers_if_owner(self.call_id, self.audio_gen);
+        }
+    }
+}
+
+async fn send_hangup_signals_for_state(s_snap: Session, mut st: PureRustCallState) {
+    let duration_sec = if st.is_connected {
+        st.started_at.elapsed().as_secs()
+    } else {
+        0
+    };
+    let thread_id = st.thread_id.clone();
+    let partner_id = st.partner_id.clone();
+    let call_id = st.call_id;
+    let call_type = CallType::from_flags(st.is_video, st.is_group) as u8;
+    let leg_call_type: u8 = if st.is_video { 3 } else { 1 };
+    let rtp_ip = st.rtp_ip.clone();
+    let rtcp_ip = st.rtcp_ip.clone();
+    let sess_id = st.sess_id.clone();
+    let is_native_group = st.is_native_group;
+    let is_caller = st.is_caller;
+    let is_connected = st.is_connected;
+    let group_host_call = st.group_host_call.clone();
+    let group_partners_str = st.group_partners_str.clone();
+    let extra_hangup: Vec<(String, i64, bool)> = st
+        .extra_legs
+        .drain(..)
+        .map(|l| (l.partner_id.clone(), l.call_id, l.is_connected))
+        .collect();
+    drop(st);
+
+    if is_native_group {
+        let clean_gid = thread_id
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G')
+            .to_string();
+        let grp_call_type_wire: u8 = if call_type == CallType::GroupVideo as u8 {
+            1
+        } else {
+            0
+        };
+        let cmd_code = if is_connected { 12438 } else { 12437 };
+        let host_val: Value = group_host_call
+            .parse::<u64>()
+            .map(|n| json!(n))
+            .unwrap_or_else(|_| json!(group_host_call));
+        let partners_val = if group_partners_str.is_empty() {
+            "[]".to_string()
+        } else {
+            group_partners_str
+        };
+        let body = json!({
+            "calleeId": host_val,
+            "callId": call_id,
+            "callType": grp_call_type_wire,
+            "hostCall": host_val,
+            "data": "",
+            "partners": partners_val,
+            "groupId": clean_gid
+        });
+        let _ = dispatch_send_signal(&s_snap, cmd_code, &body).await;
+    } else if is_caller && !is_connected {
+        let req_405 = json!({
+            "toId": partner_id,
+            "callId": call_id,
+            "callType": leg_call_type
+        });
+        let _ = dispatch_send_signal(&s_snap, 405, &req_405).await;
+    } else if !is_caller && !is_connected {
+        let req_402 = json!({
+            "callerId": partner_id,
+            "callId": call_id,
+            "status": 3,
+            "codec": "",
+            "rtcpAddress": rtcp_ip,
+            "rtpAddress": rtp_ip,
+            "session_id": sess_id
+        });
+        let _ = dispatch_send_signal(&s_snap, 402, &req_402).await;
+    } else {
+        let req_409 = json!({
+            "toId": partner_id,
+            "callId": call_id
+        });
+        let _ = dispatch_send_signal(&s_snap, 409, &req_409).await;
+        let req_406 = json!({
+            "callId": call_id,
+            "partnerId": partner_id,
+            "status": 0,
+            "data": "{}",
+            "duration": duration_sec,
+            "role": if is_caller { 1 } else { 0 }
+        });
+        let _ = dispatch_send_signal(&s_snap, 406, &req_406).await;
+    }
+    for (ext_pid, ext_cid, ext_conn) in extra_hangup {
+        if ext_conn {
+            let r409 = json!({ "toId": ext_pid, "callId": ext_cid });
+            let _ = dispatch_send_signal(&s_snap, 409, &r409).await;
+        } else {
+            let r405 = json!({
+                "toId": ext_pid,
+                "callId": ext_cid,
+                "callType": leg_call_type
+            });
+            let _ = dispatch_send_signal(&s_snap, 405, &r405).await;
         }
     }
 }
@@ -2260,30 +2385,380 @@ pub fn build_callee_extend_data(
     format!("{extend_obj}\n")
 }
 
+/// Structured acknowledgement failure for [`CallBridge::make_call_with_reserved_id`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MakeCallAckError {
+    Rejected(String),
+    TimedOut(String),
+}
+
+impl MakeCallAckError {
+    /// Return the error text carried by either acknowledgement failure variant.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Rejected(msg) | Self::TimedOut(msg) => msg.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for MakeCallAckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Structured outcome for [`CallBridge::answer_call_for_ack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerCallOutcome {
+    /// Signaling and local state transition completed before the wait deadline.
+    Completed,
+    /// Signaling is still in flight past the caller ack deadline; caller must reconcile via status.
+    Pending(String),
+}
+
+/// Progress snapshot across an incoming-call answer signaling sequence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerSignalProgress {
+    /// Whether group answer (`12436`) has been dispatched.
+    pub attempted_12436: bool,
+    /// Whether group answer (`12436`) was acknowledged as succeeded by the server.
+    pub joined_12436: bool,
+    /// Whether group join (`12043`) has been dispatched.
+    pub attempted_12043: bool,
+    /// Whether group join (`12043`) was acknowledged as succeeded by the server.
+    pub joined_12043: bool,
+    /// Whether answer signal (`402`) has been dispatched.
+    pub attempted_402: bool,
+    /// Whether answer signal (`402`) was acknowledged as succeeded by the server.
+    pub succeeded_402: bool,
+}
+
+/// Determine fail-closed remote teardown command IDs after an answer sequence fails, times out,
+/// or loses ownership of the local call invite.
+pub fn answer_teardown_commands(
+    is_group: bool,
+    progress: AnswerSignalProgress,
+    indeterminate: bool,
+) -> Vec<i64> {
+    if is_group {
+        if progress.joined_12043 {
+            vec![12438]
+        } else if progress.attempted_12043 && indeterminate {
+            vec![12438, 12437]
+        } else if progress.joined_12436 || (progress.attempted_12436 && indeterminate) {
+            vec![12437]
+        } else {
+            Vec::new()
+        }
+    } else if progress.succeeded_402 {
+        vec![409, 406]
+    } else if progress.attempted_402 && indeterminate {
+        vec![409, 406, 402]
+    } else {
+        Vec::new()
+    }
+}
+
+struct AnswerSigError {
+    message: String,
+    indeterminate: bool,
+}
+
+fn check_signal_response(resp: &Result<Value>, cmd: i64) -> Result<(), String> {
+    match resp {
+        Ok(val) => {
+            let status = val
+                .get("status")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(0);
+            if status == 0 {
+                Ok(())
+            } else {
+                let msg = val
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Lệnh tín hiệu cuộc gọi bị từ chối");
+                Err(format!("{msg} (cmd={cmd}, status={status})"))
+            }
+        }
+        Err(e) => Err(format!("Lỗi gửi tín hiệu {cmd}: {e}")),
+    }
+}
+
+fn check_answer_signal_response(resp: &Result<Value>, cmd: i64) -> Result<(), AnswerSigError> {
+    match resp {
+        Ok(val) => {
+            let status = val
+                .get("status")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(0);
+            if status == 0 {
+                Ok(())
+            } else {
+                let msg = val
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Lệnh tín hiệu cuộc gọi bị từ chối");
+                Err(AnswerSigError {
+                    message: format!("{msg} (cmd={cmd}, status={status})"),
+                    indeterminate: false,
+                })
+            }
+        }
+        Err(e) => Err(AnswerSigError {
+            message: format!("Lỗi gửi tín hiệu {cmd}: {e}"),
+            indeterminate: true,
+        }),
+    }
+}
+
+struct AnswerTeardownParams<'a> {
+    s_snap: &'a Session,
+    caller_id: &'a str,
+    call_id: i64,
+    codec_str: &'a str,
+    rtcp_ip: &'a str,
+    rtp_ip: &'a str,
+    sess_id: &'a str,
+    group_meta: Option<&'a (String, Value, u8, String)>,
+    progress: AnswerSignalProgress,
+    indeterminate: bool,
+}
+
+async fn send_answer_teardown_signals(p: AnswerTeardownParams<'_>) {
+    let AnswerTeardownParams {
+        s_snap,
+        caller_id,
+        call_id,
+        codec_str,
+        rtcp_ip,
+        rtp_ip,
+        sess_id,
+        group_meta,
+        progress,
+        indeterminate,
+    } = p;
+    let cmds = answer_teardown_commands(group_meta.is_some(), progress, indeterminate);
+    if cmds.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for cmd in cmds {
+            match cmd {
+                12437 | 12438 => {
+                    if let Some((clean_gid, host_val, grp_call_type_wire, partners_val)) =
+                        group_meta
+                    {
+                        let teardown_req = json!({
+                            "calleeId": host_val,
+                            "callId": call_id,
+                            "callType": grp_call_type_wire,
+                            "hostCall": host_val,
+                            "data": "",
+                            "partners": partners_val,
+                            "groupId": clean_gid
+                        });
+                        let _ = dispatch_send_signal(s_snap, cmd, &teardown_req).await;
+                    }
+                }
+                409 => {
+                    let req_409 = json!({
+                        "toId": caller_id,
+                        "callId": call_id
+                    });
+                    let _ = dispatch_send_signal(s_snap, 409, &req_409).await;
+                }
+                406 => {
+                    let req_406 = json!({
+                        "callId": call_id,
+                        "partnerId": caller_id,
+                        "status": 0,
+                        "data": "{}",
+                        "duration": 0,
+                        "role": 0
+                    });
+                    let _ = dispatch_send_signal(s_snap, 406, &req_406).await;
+                }
+                402 => {
+                    let req_402 = json!({
+                        "callerId": caller_id,
+                        "callId": call_id,
+                        "status": 3,
+                        "codec": codec_str,
+                        "rtcpAddress": rtcp_ip,
+                        "rtpAddress": rtp_ip,
+                        "session_id": sess_id,
+                    });
+                    let _ = dispatch_send_signal(s_snap, 402, &req_402).await;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+}
+
 enum CallEngineCmd {
     MakeCall {
+        dial_id: u64,
         partner_id: String,
         partner_name: String,
         is_video: bool,
         is_group: bool,
+        ack: Option<oneshot::Sender<Result<u64, String>>>,
     },
     AnswerCall {
+        expected_call_id: Option<i64>,
         accept: bool,
         cam_start_off: bool,
+        ack: Option<oneshot::Sender<Result<(), String>>>,
     },
     SetMediaState {
-        is_on_mic: bool,
-        is_on_cam: bool,
+        expected_call_id: Option<i64>,
+        is_on_mic: Option<bool>,
+        is_on_cam: Option<bool>,
+        ack: Option<oneshot::Sender<Option<(bool, bool)>>>,
     },
     InviteGroupMembers {
         user_ids: Vec<String>,
     },
-    EndCall,
+    EndCall {
+        expected_call_id: Option<i64>,
+        expected_dial_id: Option<u64>,
+        ack: Option<oneshot::Sender<bool>>,
+    },
     ControlEvent(Value),
+    ResetForSessionChange {
+        ack: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+/// Parameters for seeding an active call state in tests via [`CallBridge::seed_active_call_for_test`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct SeedActiveCallParams<'a> {
+    pub call_id: i64,
+    pub partner_id: &'a str,
+    pub is_caller: bool,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub mic_enabled: bool,
+    pub cam_enabled: bool,
+}
+
+/// Domain-level call and decoded video frame events emitted by headless [`CallBridge`] workers.
+///
+/// Metadata semantics: `call_id: None` or `thread_id: None` means the event either belongs to no
+/// active call or the producer had no authoritative call identity. Consumers must NOT assign `None`
+/// events onto an unrelated active call.
+#[derive(Debug, Clone)]
+pub enum CallEvent {
+    IncomingCall {
+        call_id: i64,
+        caller_id: String,
+        caller_name: String,
+        is_video: bool,
+        is_group: bool,
+    },
+    StateChanged {
+        state: String,
+        /// Authoritative call ID for this transition, or `None` when not bound to a specific call.
+        call_id: Option<i64>,
+        /// Target peer/group thread ID for this transition, or `None` when unknown/unbound.
+        thread_id: Option<String>,
+    },
+    Rejected {
+        code: i64,
+        reason: String,
+        /// Call ID of the rejected call, or `None` when rejected before call allocation.
+        call_id: Option<i64>,
+        /// Peer or group thread ID of the rejected call, or `None` when unknown.
+        thread_id: Option<String>,
+    },
+    VideoFrame {
+        /// Call ID that produced the frame, or `None` if no call was active when emitted.
+        call_id: Option<i64>,
+        key: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    /// Ordered invalidation of a cached video frame stream (e.g. when a remote camera stops).
+    VideoFrameCleared {
+        /// Call ID whose stream stopped, or `None` if invalidated globally.
+        call_id: Option<i64>,
+        key: String,
+    },
+    StatusUpdate {
+        message: String,
+        /// Call ID associated with this status notice, or `None` if global/pre-allocation.
+        call_id: Option<i64>,
+        /// Peer or group thread ID associated with this status notice, or `None` if global.
+        thread_id: Option<String>,
+    },
+}
+
+/// Point-in-time snapshot of the currently active call for non-GUI consumers such as MCP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallSnapshot {
+    pub call_id: i64,
+    pub thread_id: String,
+    pub partner_id: String,
+    pub partner_name: String,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub is_caller: bool,
+    pub is_connected: bool,
+    pub duration_sec: u64,
+    pub group_active_uids: Vec<u32>,
+    /// All active call IDs belonging to this call (primary leg plus any fallback/group legs).
+    pub leg_call_ids: Vec<i64>,
+}
+
+struct PendingDialEntry {
+    call_id: Option<i64>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct PendingDials {
+    shutdown: bool,
+    entries: HashMap<u64, PendingDialEntry>,
+    installed_cids: HashMap<u64, i64>,
+}
+
+impl PendingDials {
+    fn record_installed(&mut self, dial_id: u64, call_id: i64) {
+        if self.installed_cids.len() >= 64 {
+            self.installed_cids.retain(|&k, _| k + 32 > dial_id);
+        }
+        self.installed_cids.insert(dial_id, call_id);
+    }
 }
 
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
+    active_call: Arc<Mutex<Option<PureRustCallState>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    next_dial_id: Arc<AtomicU64>,
+    reserved_dials: Arc<std::sync::Mutex<HashSet<u64>>>,
+}
+
+impl Drop for CallBridge {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.cmd_tx.send(CallEngineCmd::Shutdown);
+    }
 }
 
 impl CallBridge {
@@ -2295,7 +2770,15 @@ impl CallBridge {
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CallEngineCmd>();
         let active_call: Arc<Mutex<Option<PureRustCallState>>> = Arc::new(Mutex::new(None));
+        let active_call_handle = active_call.clone();
+        let pending_dials: Arc<Mutex<PendingDials>> = Arc::new(Mutex::new(PendingDials::default()));
+        let next_dial_id = Arc::new(AtomicU64::new(1));
+        let reserved_dials: Arc<std::sync::Mutex<HashSet<u64>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let reserved_dials_worker = reserved_dials.clone();
         let cmd_tx_inner = cmd_tx.clone();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_tx_worker = shutdown_tx.clone();
         // Call đã dismiss vì thiết bị khác xử lý (nghe/từ chối/kết thúc):
         // decline sau đó chỉ đóng UI local, TUYỆT ĐỐI không gửi 402 lên server
         // (server đã chuyển call cho mobile, 402 lúc này gây -101 + chập chờn).
@@ -2303,624 +2786,965 @@ impl CallBridge {
             std::collections::HashSet::new();
 
         tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
+            loop {
+                let cmd = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                        Some(c) => c,
+                        None => break,
+                    }
+                };
                 match cmd {
+                    CallEngineCmd::Shutdown => break,
+                    CallEngineCmd::ResetForSessionChange { ack } => {
+                        let active_clone = active_call.clone();
+                        let pd_clone = pending_dials.clone();
+                        let reserved_clone = reserved_dials_worker.clone();
+                        tokio::spawn(async move {
+                            let drained_entries: Vec<PendingDialEntry> = {
+                                let mut pd = pd_clone.lock().await;
+                                pd.installed_cids.clear();
+                                pd.entries.drain().map(|(_, entry)| entry).collect()
+                            };
+                            if let Ok(mut reserved) = reserved_clone.lock() {
+                                reserved.clear();
+                            }
+                            for mut entry in drained_entries {
+                                let _ = entry.cancel_tx.send(true);
+                                if let Some(handle) = entry.handle.take() {
+                                    handle.abort();
+                                }
+                            }
+                            {
+                                let mut g = active_clone.lock().await;
+                                *g = None;
+                            }
+                            crate::media::reset_call_audio_buffers();
+                            crate::media::set_virtual_video_source(None);
+                            crate::media::clear_failed_rx_exports();
+                            let _ = ack.send(());
+                        });
+                    }
                     CallEngineCmd::MakeCall {
+                        dial_id,
                         partner_id,
                         partner_name,
                         is_video,
                         is_group,
+                        ack,
                     } => {
-                        // Outbound-dial lock: refuse everything but the three test accounts before
-                        // any server contact, and surface it in the call overlay.
+                        let mut pd = pending_dials.lock().await;
+                        let was_reserved = reserved_dials_worker
+                            .lock()
+                            .ok()
+                            .is_some_and(|mut reserved| reserved.remove(&dial_id));
+                        if !was_reserved {
+                            drop(pd);
+                            if let Some(tx) = ack {
+                                let _ = tx.send(Err(
+                                    "Yêu cầu quay số đã bị hủy trước khi khởi tạo".into(),
+                                ));
+                            }
+                            continue;
+                        }
+                        if pd.shutdown {
+                            drop(pd);
+                            if let Some(tx) = ack {
+                                let _ = tx.send(Err("Call engine đã tắt".into()));
+                            }
+                            continue;
+                        }
                         if let Err(e) =
                             ensure_call_target_allowed(&partner_id, &partner_name, is_group)
                         {
-                            let _ = gui_tx.send(GuiEvent::CallRejected {
-                                code: -403,
-                                reason: e.to_string(),
-                            });
+                            drop(pd);
+                            let reason = e.to_string();
+                            if let Some(tx) = ack {
+                                let _ = tx.send(Err(reason.clone()));
+                            }
+                            let _ = gui_tx
+                                .with_call_meta(None, Some(partner_id))
+                                .send(GuiEvent::CallRejected { code: -403, reason });
                             egui_ctx.request_repaint();
                             continue;
                         }
 
-                        let s_snap = {
-                            let mut s_lock = session.lock().await;
-                            let needs_uid = s_lock
-                                .login
-                                .as_ref()
-                                .map(|l| {
-                                    l.uin.is_empty() || !l.uin.chars().all(|c| c.is_ascii_digit())
-                                })
-                                .unwrap_or(false);
-                            if needs_uid {
-                                if s_lock.sync_profile_me().await.is_some() {
-                                    let _ = s_lock.save_to_file("session.json");
-                                }
+                        let (dial_cancel_tx, dial_cancel_rx) = tokio::sync::watch::channel(false);
+                        pd.entries.insert(
+                            dial_id,
+                            PendingDialEntry {
+                                call_id: None,
+                                cancel_tx: dial_cancel_tx,
+                                handle: None,
+                            },
+                        );
+                        if let Some(tx) = ack {
+                            if tx.send(Ok(dial_id)).is_err() {
+                                pd.entries.remove(&dial_id);
+                                drop(pd);
+                                continue;
                             }
-                            s_lock.clone()
-                        };
+                        }
 
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(1_700_000_000_000);
-                        let call_id = ((now_ms % 1_800_000_000) + 100_000_000) as i64;
-
+                        let session_clone = session.clone();
                         let gui_tx_clone = gui_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         let active_clone = active_call.clone();
+                        let pd_clone = pending_dials.clone();
 
-                        tokio::spawn(async move {
-                            let mut group_candidates: Vec<String> = Vec::new();
-                            if is_group {
-                                let clean_gid = partner_id
-                                    .trim_start_matches("group_")
-                                    .trim_start_matches('g')
-                                    .trim_start_matches('G')
-                                    .to_string();
-                                let my_uid = s_snap
-                                    .login
-                                    .as_ref()
-                                    .map(|l| l.uin.trim().to_string())
-                                    .unwrap_or_default();
-                                let mut partners_vec: Vec<String> = Vec::new();
-                                let mut grp_name = partner_name.clone();
-                                let mut grp_avt = String::new();
-                                let mut max_users: u64 = 8;
-                                if let Ok((info_map, _)) = crate::chat::fetch_group_profiles(
-                                    &s_snap,
-                                    std::slice::from_ref(&clean_gid),
-                                )
-                                .await
-                                {
-                                    if let Some(info) = info_map
-                                        .get(&clean_gid)
-                                        .or_else(|| info_map.get(&partner_id))
+                        let dial_handle = tokio::spawn(async move {
+                            let pd_finish = pd_clone.clone();
+                            let dial_body = async move {
+                                if *dial_cancel_rx.borrow() || pd_clone.lock().await.shutdown {
+                                    return;
+                                }
+                                let s_snap = {
+                                    let mut s_lock = session_clone.lock().await;
+                                    let needs_uid = s_lock
+                                        .login
+                                        .as_ref()
+                                        .map(|l| {
+                                            l.uin.is_empty()
+                                                || !l.uin.chars().all(|c| c.is_ascii_digit())
+                                        })
+                                        .unwrap_or(false);
+                                    if needs_uid && s_lock.sync_profile_me().await.is_some() {
+                                        let _ = s_lock.save_to_file("session.json");
+                                    }
+                                    s_lock.clone()
+                                };
+                                if *dial_cancel_rx.borrow() || pd_clone.lock().await.shutdown {
+                                    return;
+                                }
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(1_700_000_000_000);
+                                let call_id = (now_ms % 1_800_000_000) + 100_000_000;
+                                let mut group_candidates: Vec<String> = Vec::new();
+                                if is_group {
+                                    let clean_gid = partner_id
+                                        .trim_start_matches("group_")
+                                        .trim_start_matches('g')
+                                        .trim_start_matches('G')
+                                        .to_string();
+                                    let my_uid = s_snap
+                                        .login
+                                        .as_ref()
+                                        .map(|l| l.uin.trim().to_string())
+                                        .unwrap_or_default();
+                                    let mut partners_vec: Vec<String> = Vec::new();
+                                    let mut grp_name = partner_name.clone();
+                                    let mut grp_avt = String::new();
+                                    let mut max_users: u64 = 8;
+                                    if let Ok((info_map, _)) = crate::chat::fetch_group_profiles(
+                                        &s_snap,
+                                        std::slice::from_ref(&clean_gid),
+                                    )
+                                    .await
                                     {
-                                        if let Some(n) = info.get("name").and_then(Value::as_str) {
-                                            if !n.is_empty() {
-                                                grp_name = n.to_string();
-                                            }
-                                        }
-                                        if let Some(a) = info
-                                            .get("fullAvt")
-                                            .or_else(|| info.get("avt"))
-                                            .and_then(Value::as_str)
+                                        if let Some(info) = info_map
+                                            .get(&clean_gid)
+                                            .or_else(|| info_map.get(&partner_id))
                                         {
-                                            grp_avt = a.to_string();
-                                        }
-                                        if let Some(arr) =
-                                            info.get("memVerList").and_then(Value::as_array)
-                                        {
-                                            for item in arr {
-                                                if let Some(raw) = item.as_str() {
-                                                    let uid =
-                                                        raw.split('_').next().unwrap_or("").trim();
-                                                    if !uid.is_empty()
-                                                        && uid != my_uid
-                                                        && !partners_vec.iter().any(|x| x == uid)
-                                                    {
-                                                        partners_vec.push(uid.to_string());
-                                                    }
+                                            if let Some(n) =
+                                                info.get("name").and_then(Value::as_str)
+                                            {
+                                                if !n.is_empty() {
+                                                    grp_name = n.to_string();
                                                 }
                                             }
-                                        }
-                                        if partners_vec.is_empty() {
+                                            if let Some(a) = info
+                                                .get("fullAvt")
+                                                .or_else(|| info.get("avt"))
+                                                .and_then(Value::as_str)
+                                            {
+                                                grp_avt = a.to_string();
+                                            }
                                             if let Some(arr) =
-                                                info.get("memberIds").and_then(Value::as_array)
+                                                info.get("memVerList").and_then(Value::as_array)
                                             {
                                                 for item in arr {
-                                                    let uid = item
-                                                        .as_str()
-                                                        .map(str::to_string)
-                                                        .or_else(|| {
-                                                            item.as_u64().map(|n| n.to_string())
-                                                        })
-                                                        .unwrap_or_default();
-                                                    if !uid.is_empty()
-                                                        && uid != my_uid
-                                                        && !partners_vec.iter().any(|x| x == &uid)
-                                                    {
-                                                        partners_vec.push(uid);
+                                                    if let Some(raw) = item.as_str() {
+                                                        let uid = raw
+                                                            .split('_')
+                                                            .next()
+                                                            .unwrap_or("")
+                                                            .trim();
+                                                        if !uid.is_empty()
+                                                            && uid != my_uid
+                                                            && !partners_vec
+                                                                .iter()
+                                                                .any(|x| x == uid)
+                                                        {
+                                                            partners_vec.push(uid.to_string());
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                    }
-                                }
-
-                                // `ZaloCall.exe` (`0x0071712c`): Group Voice (5) -> typeRequest=0, Group Video (6) -> typeRequest=1
-                                let grp_call_type_wire: u8 = if is_video { 1 } else { 0 };
-                                let partners_str = serde_json::to_string(&partners_vec)
-                                    .unwrap_or_else(|_| "[]".into());
-                                let inner_12433 = json!({
-                                    "extraData": "",
-                                    "groupAvatar": grp_avt,
-                                    "groupId": clean_gid,
-                                    "groupName": grp_name,
-                                    "maxUsers": max_users,
-                                    "noiseId": partners_vec
-                                });
-                                let inner_12433_str =
-                                    serde_json::to_string(&inner_12433).unwrap_or_default();
-
-                                let req_12433 = json!({
-                                    "groupId": clean_gid,
-                                    "callId": call_id,
-                                    "typeRequest": grp_call_type_wire,
-                                    "data": inner_12433_str,
-                                    "partners": partners_str
-                                });
-                                let mut resp_res =
-                                    dispatch_send_signal(&s_snap, 12433, &req_12433).await;
-                                if let Ok(r) = &resp_res {
-                                    if r.get("status").and_then(Value::as_i64) == Some(2) {
-                                        let _ = upgrade_session_for_group_call(&s_snap).await;
-                                        resp_res =
-                                            dispatch_send_signal(&s_snap, 12433, &req_12433).await;
-                                    }
-                                }
-                                if let Ok(r) = &resp_res {
-                                    if let Some(pids) =
-                                        r.get("partnerIds").and_then(Value::as_array)
-                                    {
-                                        for item in pids {
-                                            let uid = item
-                                                .as_str()
-                                                .map(str::to_string)
-                                                .or_else(|| item.as_u64().map(|n| n.to_string()))
-                                                .unwrap_or_default();
-                                            if !uid.is_empty()
-                                                && uid != my_uid
-                                                && !partners_vec.iter().any(|x| x == &uid)
-                                            {
-                                                partners_vec.push(uid);
-                                            }
-                                        }
-                                    }
-                                }
-                                let status_12433 = resp_res
-                                    .as_ref()
-                                    .ok()
-                                    .and_then(|r| {
-                                        r.get("status")
-                                            .and_then(|v| {
-                                                v.as_i64().or_else(|| {
-                                                    v.as_str().and_then(|s| s.parse().ok())
-                                                })
-                                            })
-                                            .or_else(|| {
-                                                if r.get("params").is_some()
-                                                    || r.get("hostCall").is_some()
-                                                    || r.get("callId").is_some()
+                                            if partners_vec.is_empty() {
+                                                if let Some(arr) =
+                                                    info.get("memberIds").and_then(Value::as_array)
                                                 {
-                                                    Some(0)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                    })
-                                    .unwrap_or(-1);
-                                if status_12433 == 0 {
-                                    if let Ok(mut resp) = resp_res {
-                                        if let Some(p_str) =
-                                            resp.get("params").and_then(Value::as_str)
-                                        {
-                                            if let Ok(p_obj) =
-                                                serde_json::from_str::<Value>(p_str.trim())
-                                            {
-                                                if let (Some(dst), Some(src)) =
-                                                    (resp.as_object_mut(), p_obj.as_object())
-                                                {
-                                                    for (k, v) in src {
-                                                        let should_replace = match dst.get(k) {
-                                                            None => true,
-                                                            Some(Value::Null) => true,
-                                                            Some(Value::String(s)) => s.is_empty(),
-                                                            _ => false,
-                                                        };
-                                                        if should_replace {
-                                                            dst.insert(k.clone(), v.clone());
+                                                    for item in arr {
+                                                        let uid = item
+                                                            .as_str()
+                                                            .map(str::to_string)
+                                                            .or_else(|| {
+                                                                item.as_u64().map(|n| n.to_string())
+                                                            })
+                                                            .unwrap_or_default();
+                                                        if !uid.is_empty()
+                                                            && uid != my_uid
+                                                            && !partners_vec
+                                                                .iter()
+                                                                .any(|x| x == &uid)
+                                                        {
+                                                            partners_vec.push(uid);
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                        let real_call_id = resp
-                                            .get("callId")
-                                            .or_else(|| resp.get("id"))
-                                            .and_then(|v| {
-                                                v.as_i64().or_else(|| {
-                                                    v.as_str().and_then(|s| s.parse().ok())
-                                                })
-                                            })
-                                            .unwrap_or(call_id);
-                                        if let Some(mu) =
-                                            resp.get("maxUsers").and_then(Value::as_u64)
-                                        {
-                                            max_users = mu;
+                                    }
+
+                                    if *dial_cancel_rx.borrow()
+                                        || {
+                                            let pd = pd_clone.lock().await;
+                                            pd.shutdown || !pd.entries.contains_key(&dial_id)
                                         }
-                                        let host_call_u64 = resp
-                                            .get("hostCall")
-                                            .or_else(|| resp.get("fromId"))
-                                            .and_then(|v| {
-                                                v.as_u64().or_else(|| {
-                                                    v.as_i64()
-                                                        .and_then(|n| u64::try_from(n).ok())
-                                                        .or_else(|| {
-                                                            v.as_str().and_then(|s| s.parse().ok())
+                                    {
+                                        return;
+                                    }
+
+                                    // `ZaloCall.exe` (`0x0071712c`): Group Voice (5) -> typeRequest=0, Group Video (6) -> typeRequest=1
+                                    let grp_call_type_wire: u8 = if is_video { 1 } else { 0 };
+                                    let partners_str = serde_json::to_string(&partners_vec)
+                                        .unwrap_or_else(|_| "[]".into());
+                                    let inner_12433 = json!({
+                                        "extraData": "",
+                                        "groupAvatar": grp_avt,
+                                        "groupId": clean_gid,
+                                        "groupName": grp_name,
+                                        "maxUsers": max_users,
+                                        "noiseId": partners_vec
+                                    });
+                                    let inner_12433_str =
+                                        serde_json::to_string(&inner_12433).unwrap_or_default();
+
+                                    let req_12433 = json!({
+                                        "groupId": clean_gid,
+                                        "callId": call_id,
+                                        "typeRequest": grp_call_type_wire,
+                                        "data": inner_12433_str,
+                                        "partners": partners_str
+                                    });
+                                    let mut resp_res =
+                                        dispatch_send_signal(&s_snap, 12433, &req_12433).await;
+                                    if let Ok(r) = &resp_res {
+                                        if r.get("status").and_then(Value::as_i64) == Some(2) {
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                return;
+                                            }
+                                            let _ = upgrade_session_for_group_call(&s_snap).await;
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                return;
+                                            }
+                                            resp_res =
+                                                dispatch_send_signal(&s_snap, 12433, &req_12433)
+                                                    .await;
+                                        }
+                                    }
+                                    if let Ok(r) = &resp_res {
+                                        if let Some(pids) =
+                                            r.get("partnerIds").and_then(Value::as_array)
+                                        {
+                                            for item in pids {
+                                                let uid = item
+                                                    .as_str()
+                                                    .map(str::to_string)
+                                                    .or_else(|| {
+                                                        item.as_u64().map(|n| n.to_string())
+                                                    })
+                                                    .unwrap_or_default();
+                                                if !uid.is_empty()
+                                                    && uid != my_uid
+                                                    && !partners_vec.iter().any(|x| x == &uid)
+                                                {
+                                                    partners_vec.push(uid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let status_12433 = resp_res
+                                        .as_ref()
+                                        .ok()
+                                        .and_then(|r| {
+                                            r.get("status")
+                                                .and_then(|v| {
+                                                    v.as_i64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse().ok())
+                                                    })
+                                                })
+                                                .or_else(|| {
+                                                    if r.get("params").is_some()
+                                                        || r.get("hostCall").is_some()
+                                                        || r.get("callId").is_some()
+                                                    {
+                                                        Some(0)
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                        })
+                                        .unwrap_or(-1);
+                                    if status_12433 == 0 {
+                                        if let Ok(mut resp) = resp_res {
+                                            if let Some(p_str) =
+                                                resp.get("params").and_then(Value::as_str)
+                                            {
+                                                if let Ok(p_obj) =
+                                                    serde_json::from_str::<Value>(p_str.trim())
+                                                {
+                                                    if let (Some(dst), Some(src)) =
+                                                        (resp.as_object_mut(), p_obj.as_object())
+                                                    {
+                                                        for (k, v) in src {
+                                                            let should_replace = match dst.get(k) {
+                                                                None => true,
+                                                                Some(Value::Null) => true,
+                                                                Some(Value::String(s)) => {
+                                                                    s.is_empty()
+                                                                }
+                                                                _ => false,
+                                                            };
+                                                            if should_replace {
+                                                                dst.insert(k.clone(), v.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let real_call_id = resp
+                                                .get("callId")
+                                                .or_else(|| resp.get("id"))
+                                                .and_then(|v| {
+                                                    v.as_i64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse().ok())
+                                                    })
+                                                })
+                                                .unwrap_or(call_id);
+                                            if let Some(mu) =
+                                                resp.get("maxUsers").and_then(Value::as_u64)
+                                            {
+                                                max_users = mu;
+                                            }
+                                            let host_call_u64 = resp
+                                                .get("hostCall")
+                                                .or_else(|| resp.get("fromId"))
+                                                .and_then(|v| {
+                                                    v.as_u64().or_else(|| {
+                                                        v.as_i64()
+                                                            .and_then(|n| u64::try_from(n).ok())
+                                                            .or_else(|| {
+                                                                v.as_str()
+                                                                    .and_then(|s| s.parse().ok())
+                                                            })
+                                                    })
+                                                })
+                                                .unwrap_or_else(|| uid_str_to_u32(&my_uid) as u64);
+                                            let host_call = host_call_u64.to_string();
+                                            let partners_str_after_12433 =
+                                                serde_json::to_string(&partners_vec)
+                                                    .unwrap_or_else(|_| partners_str.clone());
+                                            let cancel_req_12437 = json!({
+                                                "calleeId": host_call_u64,
+                                                "callId": real_call_id,
+                                                "callType": grp_call_type_wire,
+                                                "hostCall": host_call_u64,
+                                                "data": "",
+                                                "partners": partners_str_after_12433,
+                                                "groupId": clean_gid
+                                            });
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            let group_id_u64 = resp
+                                                .get("groupId")
+                                                .and_then(|v| {
+                                                    v.as_u64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse().ok())
+                                                    })
+                                                })
+                                                .or_else(|| clean_gid.parse::<u64>().ok())
+                                                .unwrap_or(0);
+                                            let group_id_u32 = group_id_u64 as u32;
+                                            let sess_id_raw = resp
+                                                .pointer("/callSetting/session")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                                .or_else(|| {
+                                                    resp.get("session")
+                                                        .and_then(Value::as_str)
+                                                        .filter(|s| !s.is_empty())
+                                                })
+                                                .or_else(|| {
+                                                    resp.get("sessId")
+                                                        .and_then(Value::as_str)
+                                                        .filter(|s| !s.is_empty())
+                                                })
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let from_uid_u32 = s_snap
+                                                .zpw_sek
+                                                .as_deref()
+                                                .and_then(|sek| sek.split('.').nth(1))
+                                                .and_then(|x| x.parse::<u32>().ok())
+                                                .unwrap_or_else(|| uid_str_to_u32(&my_uid));
+                                            let partner_uid_u32 = resp
+                                                .get("toId")
+                                                .and_then(Value::as_array)
+                                                .and_then(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(|v| {
+                                                            v.as_u64()
+                                                                .or_else(|| {
+                                                                    v.as_str().and_then(|s| {
+                                                                        s.parse().ok()
+                                                                    })
+                                                                })
+                                                                .map(|n| n as u32)
+                                                        })
+                                                        .find(|&uid| {
+                                                            uid != 0 && uid != from_uid_u32
                                                         })
                                                 })
-                                            })
-                                            .unwrap_or_else(|| uid_str_to_u32(&my_uid) as u64);
-                                        let host_call = host_call_u64.to_string();
-                                        let group_id_u64 = resp
-                                            .get("groupId")
-                                            .and_then(|v| {
-                                                v.as_u64().or_else(|| {
-                                                    v.as_str().and_then(|s| s.parse().ok())
+                                                .unwrap_or(host_call_u64 as u32);
+                                            let group_pending_uids: Vec<u32> = resp
+                                                .get("toId")
+                                                .and_then(Value::as_array)
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(|v| {
+                                                            v.as_u64()
+                                                                .or_else(|| {
+                                                                    v.as_str().and_then(|s| {
+                                                                        s.parse().ok()
+                                                                    })
+                                                                })
+                                                                .map(|n| n as u32)
+                                                        })
+                                                        .filter(|&uid| {
+                                                            uid != 0 && uid != from_uid_u32
+                                                        })
+                                                        .collect()
                                                 })
-                                            })
-                                            .or_else(|| clean_gid.parse::<u64>().ok())
-                                            .unwrap_or(0);
-                                        let group_id_u32 = group_id_u64 as u32;
-                                        let sess_id_raw = resp
-                                            .pointer("/callSetting/session")
-                                            .and_then(Value::as_str)
-                                            .filter(|s| !s.is_empty())
-                                            .or_else(|| {
-                                                resp.get("session")
-                                                    .and_then(Value::as_str)
-                                                    .filter(|s| !s.is_empty())
-                                            })
-                                            .or_else(|| {
-                                                resp.get("sessId")
-                                                    .and_then(Value::as_str)
-                                                    .filter(|s| !s.is_empty())
-                                            })
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let from_uid_u32 = s_snap
-                                            .zpw_sek
-                                            .as_deref()
-                                            .and_then(|sek| sek.split('.').nth(1))
-                                            .and_then(|x| x.parse::<u32>().ok())
-                                            .unwrap_or_else(|| uid_str_to_u32(&my_uid));
-                                        let partner_uid_u32 = resp
-                                            .get("toId")
-                                            .and_then(Value::as_array)
-                                            .and_then(|arr| {
-                                                arr.iter()
-                                                    .filter_map(|v| {
-                                                        v.as_u64()
-                                                            .or_else(|| {
-                                                                v.as_str()
-                                                                    .and_then(|s| s.parse().ok())
-                                                            })
-                                                            .map(|n| n as u32)
-                                                    })
-                                                    .find(|&uid| uid != 0 && uid != from_uid_u32)
-                                            })
-                                            .unwrap_or(host_call_u64 as u32);
-                                        let group_pending_uids: Vec<u32> = resp
-                                            .get("toId")
-                                            .and_then(Value::as_array)
-                                            .map(|arr| {
-                                                arr.iter()
-                                                    .filter_map(|v| {
-                                                        v.as_u64()
-                                                            .or_else(|| {
-                                                                v.as_str()
-                                                                    .and_then(|s| s.parse().ok())
-                                                            })
-                                                            .map(|n| n as u32)
-                                                    })
-                                                    .filter(|&uid| uid != 0 && uid != from_uid_u32)
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
-                                        let (
-                                            udp_rtp_sock,
-                                            udp_rtcp_sock,
-                                            keepalive_abort,
-                                            zrtp_probe,
-                                        ) = start_zrtp_udp_relay_session_with_probe(
-                                            &resp,
-                                            from_uid_u32,
-                                            partner_uid_u32,
-                                            real_call_id as u32,
-                                            true,
-                                            &sess_id_raw,
-                                            Some(group_id_u32),
-                                        )
-                                        .await;
-                                        let (rtp_ip, rtcp_ip, mut sess_id, codec_str, extend_str) =
-                                            build_pure_rust_invite_fields_with_probe(
+                                                .unwrap_or_default();
+                                            let (
+                                                udp_rtp_sock,
+                                                udp_rtcp_sock,
+                                                keepalive_abort,
+                                                zrtp_probe,
+                                            ) = start_zrtp_udp_relay_session_with_probe(
+                                                &resp,
+                                                from_uid_u32,
+                                                partner_uid_u32,
+                                                real_call_id as u32,
+                                                true,
+                                                &sess_id_raw,
+                                                Some(group_id_u32),
+                                            )
+                                            .await;
+                                            let (
+                                                rtp_ip,
+                                                rtcp_ip,
+                                                mut sess_id,
+                                                codec_str,
+                                                extend_str,
+                                            ) = build_pure_rust_invite_fields_with_probe(
                                                 &resp,
                                                 is_video,
                                                 Some(zrtp_probe.local_port),
                                                 Some(&zrtp_probe),
                                             );
-                                        if sess_id.is_empty() {
-                                            sess_id = sess_id_raw.clone();
-                                        }
-                                        let partners_str_updated =
-                                            serde_json::to_string(&partners_vec)
-                                                .unwrap_or_else(|_| partners_str.clone());
-                                        let inner_12434_meta = json!({
-                                            "extraData": "",
-                                            "groupAvatar": grp_avt,
-                                            "groupName": grp_name,
-                                            "hostCall": host_call_u64,
-                                            "maxUsers": max_users,
-                                            "noiseId": partners_vec
-                                        });
-                                        let outer_12434_data = json!({
-                                            "codec": codec_str,
-                                            "data": serde_json::to_string(&inner_12434_meta).unwrap_or_default(),
-                                            "extendData": extend_str,
-                                            "rtcpAddress": rtcp_ip,
-                                            "rtcpAddressIPv6": "",
-                                            "rtpAddress": rtp_ip,
-                                            "rtpAddressIPv6": ""
-                                        });
-                                        let req_12434 = json!({
-                                            "calleeId": host_call_u64,
-                                            "callId": real_call_id,
-                                            "callType": grp_call_type_wire,
-                                            "data": serde_json::to_string(&outer_12434_data).unwrap_or_default(),
-                                            "session": sess_id,
-                                            "partners": partners_str_updated,
-                                            "groupId": clean_gid
-                                        });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12434, &req_12434).await;
-                                        let req_12098_init = json!({
-                                            "callId": real_call_id,
-                                            "hostCall": host_call_u64,
-                                            "userId": from_uid_u32 as u64,
-                                            "callState": 3,
-                                            "audioState": 1,
-                                            "videoState": if is_video { 1 } else { 0 },
-                                            "params": ""
-                                        });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12098, &req_12098_init)
+                                            if sess_id.is_empty() {
+                                                sess_id = sess_id_raw.clone();
+                                            }
+                                            let partners_str_updated =
+                                                serde_json::to_string(&partners_vec)
+                                                    .unwrap_or_else(|_| partners_str.clone());
+                                            let inner_12434_meta = json!({
+                                                "extraData": "",
+                                                "groupAvatar": grp_avt,
+                                                "groupName": grp_name,
+                                                "hostCall": host_call_u64,
+                                                "maxUsers": max_users,
+                                                "noiseId": partners_vec
+                                            });
+                                            let outer_12434_data = json!({
+                                                "codec": codec_str,
+                                                "data": serde_json::to_string(&inner_12434_meta).unwrap_or_default(),
+                                                "extendData": extend_str,
+                                                "rtcpAddress": rtcp_ip,
+                                                "rtcpAddressIPv6": "",
+                                                "rtpAddress": rtp_ip,
+                                                "rtpAddressIPv6": ""
+                                            });
+                                            let req_12434 = json!({
+                                                "calleeId": host_call_u64,
+                                                "callId": real_call_id,
+                                                "callType": grp_call_type_wire,
+                                                "data": serde_json::to_string(&outer_12434_data).unwrap_or_default(),
+                                                "session": sess_id,
+                                                "partners": partners_str_updated,
+                                                "groupId": clean_gid
+                                            });
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                if let Some(ref tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
                                                 .await;
-                                        crate::media::set_group_srtp_key(
-                                            Some(sess_id.clone()),
-                                            true,
-                                        );
-                                        let media_handle =
-                                            crate::media::MediaHandle::start_with_sockets(
-                                                rtp_ip.clone(),
-                                                rtcp_ip.clone(),
+                                                return;
+                                            }
+                                            let resp_12434 = dispatch_send_signal(
+                                                &s_snap, 12434, &req_12434,
+                                            )
+                                            .await;
+                                            if let Err(err_12434) =
+                                                check_signal_response(&resp_12434, 12434)
+                                            {
+                                                if let Some(ref tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                let should_emit = {
+                                                    let mut pd = pd_clone.lock().await;
+                                                    pd.entries.remove(&dial_id);
+                                                    !(pd.shutdown || *dial_cancel_rx.borrow())
+                                                };
+                                                if should_emit {
+                                                    let _ = gui_tx_clone
+                                                        .with_call_meta(
+                                                            Some(real_call_id),
+                                                            Some(partner_id),
+                                                        )
+                                                        .send(GuiEvent::CallRejected {
+                                                            code: -1,
+                                                            reason: err_12434,
+                                                        });
+                                                    ctx_clone.request_repaint();
+                                                }
+                                                return;
+                                            }
+                                            if *dial_cancel_rx.borrow()
+                                                || {
+                                                    let pd = pd_clone.lock().await;
+                                                    pd.shutdown || !pd.entries.contains_key(&dial_id)
+                                                }
+                                            {
+                                                if let Some(ref tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let _ = dispatch_send_signal(
+                                                    &s_snap,
+                                                    12437,
+                                                    &cancel_req_12437,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            let req_12098_init = json!({
+                                                "callId": real_call_id,
+                                                "hostCall": host_call_u64,
+                                                "userId": from_uid_u32 as u64,
+                                                "callState": 3,
+                                                "audioState": 1,
+                                                "videoState": if is_video { 1 } else { 0 },
+                                                "params": ""
+                                            });
+                                            let _ = dispatch_send_signal(
+                                                &s_snap,
+                                                12098,
+                                                &req_12098_init,
+                                            )
+                                            .await;
+                                            let mut pd = pd_clone.lock().await;
+                                            let mut active_guard = active_clone.lock().await;
+                                            let cancelled = pd.shutdown
+                                                || *dial_cancel_rx.borrow()
+                                                || !pd.entries.contains_key(&dial_id);
+                                            if cancelled || active_guard.is_some() {
+                                                drop(active_guard);
+                                                drop(pd);
+                                                let temp_st = PureRustCallState {
+                                                    call_id: real_call_id,
+                                                    dial_id: Some(dial_id),
+                                                    audio_gen: 0,
+                                                    thread_id: partner_id.clone(),
+                                                    partner_id,
+                                                    partner_name: grp_name,
+                                                    is_video,
+                                                    mic_enabled: true,
+                                                    cam_enabled: false,
+                                                    is_group: true,
+                                                    is_native_group: true,
+                                                    is_caller: true,
+                                                    is_connected: false,
+                                                    answer_in_progress: false,
+                                                    started_at: std::time::Instant::now(),
+                                                    sess_id,
+                                                    rtp_ip,
+                                                    rtcp_ip,
+                                                    extend_data: extend_str,
+                                                    from_uid_u32,
+                                                    partner_uid_u32,
+                                                    relay_token: zrtp_probe.token,
+                                                    group_id_u32,
+                                                    group_host_call: host_call,
+                                                    group_partners_str: partners_str_updated,
+                                                    group_pending_uids,
+                                                    group_active_uids: Vec::new(),
+                                                    server_tokens: zrtp_probe.server_tokens,
+                                                    udp_rtp_sock,
+                                                    udp_rtcp_sock,
+                                                    keepalive_abort,
+                                                    audio: None,
+                                                    media: None,
+                                                    extra_legs: Vec::new(),
+                                                    invite_payload: Value::Null,
+                                                    ringing_sent: true,
+                                                };
+                                                send_hangup_signals_for_state(s_snap, temp_st)
+                                                    .await;
+                                                return;
+                                            }
+                                            let audio_gen = next_call_audio_gen();
+                                            crate::media::set_active_media_call_owner(
+                                                Some(real_call_id),
+                                                audio_gen,
+                                            );
+                                            crate::media::set_group_srtp_key(
+                                                Some(sess_id.clone()),
+                                                true,
+                                            );
+                                            let ev_tx = gui_tx_clone.with_call_meta(
+                                                Some(real_call_id),
+                                                Some(partner_id.clone()),
+                                            );
+                                            let media_handle =
+                                                crate::media::MediaHandle::start_with_sockets(
+                                                    rtp_ip.clone(),
+                                                    rtcp_ip.clone(),
+                                                    from_uid_u32,
+                                                    partner_uid_u32,
+                                                    true,
+                                                    zrtp_probe.token,
+                                                    udp_rtp_sock.clone(),
+                                                    udp_rtcp_sock.clone(),
+                                                    0,
+                                                    is_video,
+                                                    Some(ev_tx.clone()),
+                                                    Some(ctx_clone.clone()),
+                                                    audio_gen,
+                                                )
+                                                .ok();
+                                            *active_guard = Some(PureRustCallState {
+                                                call_id: real_call_id,
+                                                dial_id: Some(dial_id),
+                                                audio_gen,
+                                                thread_id: partner_id.clone(),
+                                                partner_id,
+                                                partner_name: grp_name.clone(),
+                                                is_video,
+                                                mic_enabled: true,
+                                                cam_enabled: is_video,
+                                                is_group: true,
+                                                is_native_group: true,
+                                                is_caller: true,
+                                                is_connected: false,
+                                                answer_in_progress: false,
+                                                started_at: std::time::Instant::now(),
+                                                sess_id,
+                                                rtp_ip,
+                                                rtcp_ip,
+                                                extend_data: extend_str,
                                                 from_uid_u32,
                                                 partner_uid_u32,
-                                                true,
-                                                zrtp_probe.token,
-                                                udp_rtp_sock.clone(),
-                                                udp_rtcp_sock.clone(),
-                                                0,
-                                                is_video,
-                                                Some(gui_tx_clone.clone()),
-                                                Some(ctx_clone.clone()),
-                                            )
-                                            .ok();
-                                        *active_clone.lock().await = Some(PureRustCallState {
-                                            call_id: real_call_id,
-                                            thread_id: partner_id.clone(),
-                                            partner_id,
-                                            partner_name: grp_name.clone(),
-                                            is_video,
-                                            cam_enabled: is_video,
-                                            is_group: true,
-                                            is_caller: true,
-                                            is_connected: false,
-                                            started_at: std::time::Instant::now(),
-                                            sess_id,
-                                            rtp_ip,
-                                            rtcp_ip,
-                                            extend_data: extend_str,
-                                            from_uid_u32,
-                                            partner_uid_u32,
-                                            relay_token: zrtp_probe.token,
-                                            group_id_u32,
-                                            group_host_call: host_call,
-                                            group_partners_str: partners_str_updated,
-                                            group_pending_uids,
-                                            group_active_uids: Vec::new(),
-                                            server_tokens: zrtp_probe.server_tokens,
-                                            udp_rtp_sock,
-                                            udp_rtcp_sock,
-                                            keepalive_abort,
-                                            audio: None,
-                                            media: media_handle,
-                                            extra_legs: Vec::new(),
-                                            invite_payload: Value::Null,
-                                            ringing_sent: true,
-                                        });
-                                        let _ = gui_tx_clone
-                                            .send(GuiEvent::CallStateChanged("calling".into()));
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "🔔 Đang gọi nhóm {grp_name} (ID #{real_call_id})…"
-                                        )));
-                                        ctx_clone.request_repaint();
+                                                relay_token: zrtp_probe.token,
+                                                group_id_u32,
+                                                group_host_call: host_call,
+                                                group_partners_str: partners_str_updated,
+                                                group_pending_uids,
+                                                group_active_uids: Vec::new(),
+                                                server_tokens: zrtp_probe.server_tokens,
+                                                udp_rtp_sock,
+                                                udp_rtcp_sock,
+                                                keepalive_abort,
+                                                audio: None,
+                                                media: media_handle,
+                                                extra_legs: Vec::new(),
+                                                invite_payload: Value::Null,
+                                                ringing_sent: true,
+                                            });
+                                            if let Some(entry) = pd.entries.get_mut(&dial_id) {
+                                                entry.call_id = Some(real_call_id);
+                                            }
+                                            pd.record_installed(dial_id, real_call_id);
+                                            let _ = ev_tx
+                                                .send(GuiEvent::CallStateChanged("calling".into()));
+                                            drop(active_guard);
+                                            drop(pd);
+                                            let _ = ev_tx.send(GuiEvent::StatusUpdate(format!(
+                                                "🔔 Đang gọi nhóm {grp_name} (ID #{real_call_id})…"
+                                            )));
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        }
+                                    }
+                                    if partners_vec.is_empty() {
+                                        if !(*dial_cancel_rx.borrow()
+                                            || pd_clone.lock().await.shutdown)
+                                        {
+                                            let _ = gui_tx_clone
+                                            .with_call_meta(None, Some(partner_id))
+                                            .send(GuiEvent::CallRejected {
+                                                code: status_12433,
+                                                reason:
+                                                    "Không tìm thấy thành viên khả dụng trong nhóm để gọi"
+                                                        .into(),
+                                            });
+                                            ctx_clone.request_repaint();
+                                        }
                                         return;
                                     }
+                                    group_candidates = partners_vec;
                                 }
-                                if partners_vec.is_empty() {
-                                    let _ = gui_tx_clone.send(GuiEvent::CallRejected {
-                                        code: status_12433,
-                                        reason:
-                                            "Không tìm thấy thành viên khả dụng trong nhóm để gọi"
-                                                .into(),
-                                    });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                }
-                                group_candidates = partners_vec;
-                            }
 
-                            // Step 1 + 1.5 + 2: Dial all candidates concurrently (`401` -> ZRTP UDP probe -> `416`)
-                            // For a 1-1 call `candidates` has 1 UID; for a group call `candidates` has all group members
-                            // so every member's phone/Zalo rings at the same time.
-                            let candidates = if group_candidates.is_empty() {
-                                vec![partner_id.clone()]
-                            } else {
-                                group_candidates.clone()
-                            };
-                            let mut dialed_legs: Vec<GroupMemberLeg> = Vec::new();
-                            let mut last_err_reason =
-                                "Người nhận không thể nhận cuộc gọi lúc này".to_string();
-                            let mut last_err_code: i64 = -1;
-                            let dial_futs: Vec<_> = candidates
-                                .iter()
-                                .enumerate()
-                                .map(|(c_idx, cand_uid)| {
-                                    let cand_uid = cand_uid.clone();
-                                    let s_cl = s_snap.clone();
-                                    let req_call_id = call_id + (c_idx as i64) * 10;
-                                    let req_type = if is_video { 3_u8 } else { 1_u8 };
-                                    async move {
-                                        let req_401 = json!({
-                                            "calleeId": cand_uid,
-                                            "callId": req_call_id,
-                                            "codec": "[]",
-                                            "typeRequest": req_type,
-                                            "imei": s_cl.imei,
-                                        });
-                                        let resp_401 = dispatch_send_signal(&s_cl, 401, &req_401)
-                                            .await
-                                            .map_err(|e| {
-                                                (
-                                                    -1_i64,
-                                                    format!("Lỗi khởi tạo cuộc gọi (401): {e}"),
-                                                )
-                                            })?;
-                                        let status_401 = resp_401
-                                            .get("status")
-                                            .and_then(|v| {
-                                                v.as_i64().or_else(|| {
-                                                    v.as_str().and_then(|s| s.parse().ok())
-                                                })
-                                            })
-                                            .unwrap_or(0);
-                                        if status_401 != 0 {
-                                            let msg = resp_401
-                                                .get("msg")
-                                                .and_then(Value::as_str)
-                                                .filter(|m| !m.is_empty())
-                                                .unwrap_or("Không thể khởi tạo cuộc gọi")
-                                                .to_string();
-                                            return Err((status_401, msg));
-                                        }
-                                        let real_call_id = resp_401
-                                            .get("id")
-                                            .and_then(Value::as_i64)
-                                            .unwrap_or(req_call_id);
-                                        let from_uid_u32 = resp_401
-                                            .get("fromId")
-                                            .or_else(|| resp_401.get("callerId"))
-                                            .and_then(|v| {
-                                                v.as_u64().or_else(|| {
-                                                    v.as_str().and_then(|s| s.parse().ok())
-                                                })
-                                            })
-                                            .map(|v| v as u32)
-                                            .unwrap_or_else(|| {
-                                                s_cl.zpw_sek
-                                                    .as_deref()
-                                                    .and_then(|sek| sek.split('.').nth(1))
-                                                    .and_then(|x| x.parse::<u32>().ok())
-                                                    .unwrap_or_else(|| {
-                                                        s_cl.login
-                                                            .as_ref()
-                                                            .map(|l| uid_str_to_u32(&l.uin))
-                                                            .unwrap_or(0)
-                                                    })
+                                // Step 1 + 1.5 + 2: Dial all candidates concurrently (`401` -> ZRTP UDP probe -> `416`)
+                                // For a 1-1 call `candidates` has 1 UID; for a group call `candidates` has all group members
+                                // so every member's phone/Zalo rings at the same time.
+                                let candidates = if group_candidates.is_empty() {
+                                    vec![partner_id.clone()]
+                                } else {
+                                    group_candidates.clone()
+                                };
+                                let mut dialed_legs: Vec<GroupMemberLeg> = Vec::new();
+                                let mut last_err_reason =
+                                    "Người nhận không thể nhận cuộc gọi lúc này".to_string();
+                                let mut last_err_code: i64 = -1;
+                                let dial_futs: Vec<_> = candidates
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(c_idx, cand_uid)| {
+                                        let cand_uid = cand_uid.clone();
+                                        let s_cl = s_snap.clone();
+                                        let cancel_rx_leg = dial_cancel_rx.clone();
+                                        let pd_leg = pd_clone.clone();
+                                        let req_call_id = call_id + (c_idx as i64) * 10;
+                                        let req_type = if is_video { 3_u8 } else { 1_u8 };
+                                        async move {
+                                            if *cancel_rx_leg.borrow()
+                                                || pd_leg.lock().await.shutdown
+                                            {
+                                                return Err((-2_i64, "Đã hủy quay số".to_string()));
+                                            }
+                                            let req_401 = json!({
+                                                "calleeId": cand_uid,
+                                                "callId": req_call_id,
+                                                "codec": "[]",
+                                                "typeRequest": req_type,
+                                                "imei": s_cl.imei,
                                             });
-                                        let partner_uid_u32 = resp_401
-                                            .get("toId")
-                                            .or_else(|| resp_401.get("calleeId"))
-                                            .and_then(|v| {
-                                                v.as_u64().or_else(|| {
-                                                    v.as_str().and_then(|s| s.parse().ok())
+                                            let resp_401 =
+                                                dispatch_send_signal(&s_cl, 401, &req_401)
+                                                    .await
+                                                    .map_err(|e| {
+                                                        (
+                                                            -1_i64,
+                                                            format!(
+                                                                "Lỗi khởi tạo cuộc gọi (401): {e}"
+                                                            ),
+                                                        )
+                                                    })?;
+                                            let status_401 = resp_401
+                                                .get("status")
+                                                .and_then(|v| {
+                                                    v.as_i64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse().ok())
+                                                    })
                                                 })
-                                            })
-                                            .map(|v| v as u32)
-                                            .unwrap_or_else(|| uid_str_to_u32(&cand_uid));
-                                        let sess_id_raw = resp_401
-                                            .get("sessId")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let (
-                                            udp_rtp_sock,
-                                            udp_rtcp_sock,
-                                            keepalive_abort,
-                                            zrtp_probe,
-                                        ) = start_zrtp_udp_relay_session_with_probe(
-                                            &resp_401,
-                                            from_uid_u32,
-                                            partner_uid_u32,
-                                            real_call_id as u32,
-                                            true,
-                                            &sess_id_raw,
-                                            None,
-                                        )
-                                        .await;
-                                        let (rtp_ip, rtcp_ip, sess_id, codec_str, extend_str) =
-                                            build_pure_rust_invite_fields_with_probe(
-                                                &resp_401,
-                                                is_video,
-                                                Some(zrtp_probe.local_port),
-                                                Some(&zrtp_probe),
-                                            );
-                                        let req_416 = json!({
-                                            "callId": real_call_id,
-                                            "calleeId": cand_uid,
-                                            "codec": codec_str,
-                                            "extendData": extend_str,
-                                            "rtcpAddress": rtcp_ip,
-                                            "rtpAddress": rtp_ip,
-                                            "session": sess_id,
-                                            "imei": s_cl.imei,
-                                        });
-                                        match dispatch_send_signal(&s_cl, 416, &req_416).await {
-                                            Ok(resp_416) => {
-                                                let st_416 = resp_416
-                                                    .get("status")
-                                                    .and_then(|v| {
-                                                        v.as_i64().or_else(|| {
-                                                            v.as_str().and_then(|s| s.parse().ok())
+                                                .unwrap_or(0);
+                                            if status_401 != 0 {
+                                                let msg = resp_401
+                                                    .get("msg")
+                                                    .and_then(Value::as_str)
+                                                    .filter(|m| !m.is_empty())
+                                                    .unwrap_or("Không thể khởi tạo cuộc gọi")
+                                                    .to_string();
+                                                return Err((status_401, msg));
+                                            }
+                                            let real_call_id = resp_401
+                                                .get("id")
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or(req_call_id);
+                                            let from_uid_u32 = resp_401
+                                                .get("fromId")
+                                                .or_else(|| resp_401.get("callerId"))
+                                                .and_then(|v| {
+                                                    v.as_u64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse().ok())
+                                                    })
+                                                })
+                                                .map(|v| v as u32)
+                                                .unwrap_or_else(|| {
+                                                    s_cl.zpw_sek
+                                                        .as_deref()
+                                                        .and_then(|sek| sek.split('.').nth(1))
+                                                        .and_then(|x| x.parse::<u32>().ok())
+                                                        .unwrap_or_else(|| {
+                                                            s_cl.login
+                                                                .as_ref()
+                                                                .map(|l| uid_str_to_u32(&l.uin))
+                                                                .unwrap_or(0)
                                                         })
+                                                });
+                                            let partner_uid_u32 = resp_401
+                                                .get("toId")
+                                                .or_else(|| resp_401.get("calleeId"))
+                                                .and_then(|v| {
+                                                    v.as_u64().or_else(|| {
+                                                        v.as_str().and_then(|s| s.parse().ok())
                                                     })
-                                                    .unwrap_or(0);
-                                                if st_416 == 0 {
-                                                    Ok(GroupMemberLeg {
-                                                        call_id: real_call_id,
-                                                        partner_id: cand_uid,
-                                                        is_connected: false,
-                                                        from_uid_u32,
-                                                        partner_uid_u32,
-                                                        sess_id,
-                                                        rtp_ip,
-                                                        rtcp_ip,
-                                                        extend_data: extend_str,
-                                                        relay_token: zrtp_probe.token,
-                                                        server_tokens: zrtp_probe.server_tokens,
-                                                        udp_rtp_sock,
-                                                        udp_rtcp_sock,
-                                                        keepalive_abort,
-                                                        media: None,
-                                                    })
-                                                } else {
-                                                    if let Some(tx) = keepalive_abort {
-                                                        let _ = tx.send(true);
-                                                    }
-                                                    let msg = resp_416
+                                                })
+                                                .map(|v| v as u32)
+                                                .unwrap_or_else(|| uid_str_to_u32(&cand_uid));
+                                            let sess_id_raw = resp_401
+                                                .get("sessId")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let (
+                                                udp_rtp_sock,
+                                                udp_rtcp_sock,
+                                                keepalive_abort,
+                                                zrtp_probe,
+                                            ) = start_zrtp_udp_relay_session_with_probe(
+                                                &resp_401,
+                                                from_uid_u32,
+                                                partner_uid_u32,
+                                                real_call_id as u32,
+                                                true,
+                                                &sess_id_raw,
+                                                None,
+                                            )
+                                            .await;
+                                            let (rtp_ip, rtcp_ip, sess_id, codec_str, extend_str) =
+                                                build_pure_rust_invite_fields_with_probe(
+                                                    &resp_401,
+                                                    is_video,
+                                                    Some(zrtp_probe.local_port),
+                                                    Some(&zrtp_probe),
+                                                );
+                                            if *cancel_rx_leg.borrow()
+                                                || pd_leg.lock().await.shutdown
+                                            {
+                                                if let Some(tx) = keepalive_abort {
+                                                    let _ = tx.send(true);
+                                                }
+                                                let req_405 = json!({
+                                                    "toId": cand_uid,
+                                                    "callId": real_call_id,
+                                                    "callType": req_type
+                                                });
+                                                let _ = dispatch_send_signal(&s_cl, 405, &req_405)
+                                                    .await;
+                                                return Err((-2_i64, "Đã hủy quay số".to_string()));
+                                            }
+                                            let req_416 = json!({
+                                                "callId": real_call_id,
+                                                "calleeId": cand_uid,
+                                                "codec": codec_str,
+                                                "extendData": extend_str,
+                                                "rtcpAddress": rtcp_ip,
+                                                "rtpAddress": rtp_ip,
+                                                "session": sess_id,
+                                                "imei": s_cl.imei,
+                                            });
+                                            match dispatch_send_signal(&s_cl, 416, &req_416).await {
+                                                Ok(resp_416) => {
+                                                    let st_416 = resp_416
+                                                        .get("status")
+                                                        .and_then(|v| {
+                                                            v.as_i64().or_else(|| {
+                                                                v.as_str()
+                                                                    .and_then(|s| s.parse().ok())
+                                                            })
+                                                        })
+                                                        .unwrap_or(0);
+                                                    if st_416 == 0 {
+                                                        Ok(GroupMemberLeg {
+                                                            call_id: real_call_id,
+                                                            partner_id: cand_uid,
+                                                            is_connected: false,
+                                                            from_uid_u32,
+                                                            partner_uid_u32,
+                                                            sess_id,
+                                                            rtp_ip,
+                                                            rtcp_ip,
+                                                            extend_data: extend_str,
+                                                            relay_token: zrtp_probe.token,
+                                                            server_tokens: zrtp_probe.server_tokens,
+                                                            udp_rtp_sock,
+                                                            udp_rtcp_sock,
+                                                            keepalive_abort,
+                                                            media: None,
+                                                        })
+                                                    } else {
+                                                        if let Some(tx) = keepalive_abort {
+                                                            let _ = tx.send(true);
+                                                        }
+                                                        let msg = resp_416
                                                         .get("msg")
                                                         .and_then(Value::as_str)
                                                         .filter(|m| !m.is_empty())
@@ -2928,418 +3752,556 @@ impl CallBridge {
                                                             "Không thể đổ chuông tới người nhận",
                                                         )
                                                         .to_string();
-                                                    Err((st_416, msg))
+                                                        Err((st_416, msg))
+                                                    }
                                                 }
-                                            }
-                                            Err(e) => {
-                                                if let Some(tx) = keepalive_abort {
-                                                    let _ = tx.send(true);
+                                                Err(e) => {
+                                                    if let Some(tx) = keepalive_abort {
+                                                        let _ = tx.send(true);
+                                                    }
+                                                    Err((
+                                                        -1_i64,
+                                                        format!(
+                                                            "Lỗi gửi tín hiệu đổ chuông (416): {e}"
+                                                        ),
+                                                    ))
                                                 }
-                                                Err((
-                                                    -1_i64,
-                                                    format!(
-                                                        "Lỗi gửi tín hiệu đổ chuông (416): {e}"
-                                                    ),
-                                                ))
                                             }
                                         }
-                                    }
-                                })
-                                .collect();
-                            for res in futures_util::future::join_all(dial_futs).await {
-                                match res {
-                                    Ok(leg) => dialed_legs.push(leg),
-                                    Err((code, reason)) => {
-                                        last_err_code = code;
-                                        last_err_reason = reason;
+                                    })
+                                    .collect();
+                                for res in futures_util::future::join_all(dial_futs).await {
+                                    match res {
+                                        Ok(leg) => dialed_legs.push(leg),
+                                        Err((code, reason)) => {
+                                            last_err_code = code;
+                                            last_err_reason = reason;
+                                        }
                                     }
                                 }
-                            }
 
-                            if dialed_legs.is_empty() {
-                                let _ = gui_tx_clone.send(GuiEvent::CallRejected {
-                                    code: last_err_code,
-                                    reason: last_err_reason.clone(),
-                                });
-                                let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                    client_message_id: String::new(),
+                                if dialed_legs.is_empty() {
+                                    if !(*dial_cancel_rx.borrow() || pd_clone.lock().await.shutdown)
+                                    {
+                                        let ev_tx = gui_tx_clone
+                                            .with_call_meta(None, Some(partner_id.clone()));
+                                        let _ = ev_tx.send(GuiEvent::CallRejected {
+                                            code: last_err_code,
+                                            reason: last_err_reason.clone(),
+                                        });
+                                        let _ = ev_tx.send(GuiEvent::MessageSent {
+                                        client_message_id: String::new(),
+                                        thread_id: partner_id,
+                                        text: if is_video {
+                                            format!(
+                                                "📹 Cuộc gọi video đi (0s) — {last_err_reason} (Mã {last_err_code})"
+                                            )
+                                        } else {
+                                            format!(
+                                                "📞 Cuộc gọi đi (0s) — {last_err_reason} (Mã {last_err_code})"
+                                            )
+                                        },
+                                        msg_id: format!("call_{}", crate::login::unix_now()),
+                                    });
+                                        ctx_clone.request_repaint();
+                                    }
+                                    return;
+                                }
+
+                                let n_ringing = dialed_legs.len();
+                                let mut primary = dialed_legs.remove(0);
+                                let primary_cid = primary.call_id;
+                                let mut pd = pd_clone.lock().await;
+                                let mut active_guard = active_clone.lock().await;
+                                let cancelled = pd.shutdown
+                                    || *dial_cancel_rx.borrow()
+                                    || !pd.entries.contains_key(&dial_id);
+                                if cancelled || active_guard.is_some() {
+                                    drop(active_guard);
+                                    drop(pd);
+                                    let temp_st = PureRustCallState {
+                                        call_id: primary.call_id,
+                                        dial_id: Some(dial_id),
+                                        audio_gen: 0,
+                                        thread_id: partner_id.clone(),
+                                        partner_id: primary.partner_id.clone(),
+                                        partner_name,
+                                        is_video,
+                                        mic_enabled: true,
+                                        cam_enabled: false,
+                                        is_group,
+                                        is_native_group: false,
+                                        is_caller: true,
+                                        is_connected: false,
+                                        answer_in_progress: false,
+                                        started_at: std::time::Instant::now(),
+                                        sess_id: std::mem::take(&mut primary.sess_id),
+                                        rtp_ip: std::mem::take(&mut primary.rtp_ip),
+                                        rtcp_ip: std::mem::take(&mut primary.rtcp_ip),
+                                        extend_data: std::mem::take(&mut primary.extend_data),
+                                        from_uid_u32: primary.from_uid_u32,
+                                        partner_uid_u32: primary.partner_uid_u32,
+                                        relay_token: primary.relay_token,
+                                        group_id_u32: 0,
+                                        group_host_call: String::new(),
+                                        group_partners_str: String::new(),
+                                        group_pending_uids: Vec::new(),
+                                        group_active_uids: Vec::new(),
+                                        server_tokens: std::mem::take(&mut primary.server_tokens),
+                                        udp_rtp_sock: primary.udp_rtp_sock.take(),
+                                        udp_rtcp_sock: primary.udp_rtcp_sock.take(),
+                                        keepalive_abort: primary.keepalive_abort.take(),
+                                        audio: None,
+                                        media: None,
+                                        extra_legs: dialed_legs,
+                                        invite_payload: Value::Null,
+                                        ringing_sent: true,
+                                    };
+                                    send_hangup_signals_for_state(s_snap, temp_st).await;
+                                    return;
+                                }
+                                let audio_gen = next_call_audio_gen();
+                                crate::media::set_active_media_call_owner(
+                                    Some(primary_cid),
+                                    audio_gen,
+                                );
+                                let thread_for_ev = partner_id.clone();
+                                *active_guard = Some(PureRustCallState {
+                                    call_id: primary.call_id,
+                                    dial_id: Some(dial_id),
+                                    audio_gen,
                                     thread_id: partner_id,
-                                    text: if is_video {
-                                        format!(
-                                            "📹 Cuộc gọi video đi (0s) — {last_err_reason} (Mã {last_err_code})"
-                                        )
-                                    } else {
-                                        format!(
-                                            "📞 Cuộc gọi đi (0s) — {last_err_reason} (Mã {last_err_code})"
-                                        )
-                                    },
-                                    msg_id: format!("call_{}", crate::login::unix_now()),
+                                    partner_id: primary.partner_id.clone(),
+                                    partner_name: partner_name.clone(),
+                                    is_video,
+                                    mic_enabled: true,
+                                    cam_enabled: is_video,
+                                    is_group,
+                                    is_native_group: false,
+                                    is_caller: true,
+                                    is_connected: false,
+                                    answer_in_progress: false,
+                                    started_at: std::time::Instant::now(),
+                                    sess_id: std::mem::take(&mut primary.sess_id),
+                                    rtp_ip: std::mem::take(&mut primary.rtp_ip),
+                                    rtcp_ip: std::mem::take(&mut primary.rtcp_ip),
+                                    extend_data: std::mem::take(&mut primary.extend_data),
+                                    from_uid_u32: primary.from_uid_u32,
+                                    partner_uid_u32: primary.partner_uid_u32,
+                                    relay_token: primary.relay_token,
+                                    group_id_u32: 0,
+                                    group_host_call: String::new(),
+                                    group_partners_str: String::new(),
+                                    group_pending_uids: Vec::new(),
+                                    group_active_uids: Vec::new(),
+                                    server_tokens: std::mem::take(&mut primary.server_tokens),
+                                    udp_rtp_sock: primary.udp_rtp_sock.take(),
+                                    udp_rtcp_sock: primary.udp_rtcp_sock.take(),
+                                    keepalive_abort: primary.keepalive_abort.take(),
+                                    audio: None,
+                                    media: None,
+                                    extra_legs: dialed_legs,
+                                    invite_payload: Value::Null,
+                                    ringing_sent: true,
                                 });
-                                ctx_clone.request_repaint();
-                                return;
-                            }
-
-                            let n_ringing = dialed_legs.len();
-                            let mut primary = dialed_legs.remove(0);
-                            let primary_cid = primary.call_id;
-                            *active_clone.lock().await = Some(PureRustCallState {
-                                call_id: primary.call_id,
-                                thread_id: partner_id.clone(),
-                                partner_id: primary.partner_id.clone(),
-                                partner_name: partner_name.clone(),
-                                is_video,
-                                cam_enabled: is_video,
-                                is_group,
-                                is_caller: true,
-                                is_connected: false,
-                                started_at: std::time::Instant::now(),
-                                sess_id: std::mem::take(&mut primary.sess_id),
-                                rtp_ip: std::mem::take(&mut primary.rtp_ip),
-                                rtcp_ip: std::mem::take(&mut primary.rtcp_ip),
-                                extend_data: std::mem::take(&mut primary.extend_data),
-                                from_uid_u32: primary.from_uid_u32,
-                                partner_uid_u32: primary.partner_uid_u32,
-                                relay_token: primary.relay_token,
-                                group_id_u32: 0,
-                                group_host_call: String::new(),
-                                group_partners_str: String::new(),
-                                group_pending_uids: Vec::new(),
-                                group_active_uids: Vec::new(),
-                                server_tokens: std::mem::take(&mut primary.server_tokens),
-                                udp_rtp_sock: primary.udp_rtp_sock.take(),
-                                udp_rtcp_sock: primary.udp_rtcp_sock.take(),
-                                keepalive_abort: primary.keepalive_abort.take(),
-                                audio: None,
-                                media: None,
-                                extra_legs: dialed_legs,
-                                invite_payload: Value::Null,
-                                ringing_sent: true,
-                            });
-                            let _ = gui_tx_clone.send(GuiEvent::CallStateChanged("calling".into()));
-                            let status_txt = if n_ringing > 1 {
-                                format!(
+                                if let Some(entry) = pd.entries.get_mut(&dial_id) {
+                                    entry.call_id = Some(primary_cid);
+                                }
+                                pd.record_installed(dial_id, primary_cid);
+                                let ev_tx = gui_tx_clone
+                                    .with_call_meta(Some(primary_cid), Some(thread_for_ev));
+                                let _ = ev_tx.send(GuiEvent::CallStateChanged("calling".into()));
+                                drop(active_guard);
+                                drop(pd);
+                                let status_txt = if n_ringing > 1 {
+                                    format!(
                                     "🔔 Đang đổ chuông tới {n_ringing} thành viên trong {partner_name}…"
                                 )
-                            } else {
-                                format!(
+                                } else {
+                                    format!(
                                     "🔔 Đang gọi tới {partner_name} (ID cuộc gọi #{primary_cid})…"
                                 )
+                                };
+                                let _ = ev_tx.send(GuiEvent::StatusUpdate(status_txt));
+                                ctx_clone.request_repaint();
                             };
-                            let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(status_txt));
-                            ctx_clone.request_repaint();
+                            dial_body.await;
+                            pd_finish.lock().await.entries.remove(&dial_id);
                         });
+                        if let Some(entry) = pd.entries.get_mut(&dial_id) {
+                            entry.handle = Some(dial_handle);
+                        }
+                        drop(pd);
                     }
 
                     CallEngineCmd::AnswerCall {
+                        expected_call_id,
                         accept,
                         cam_start_off,
+                        ack,
                     } => {
                         let s_snap = session.lock().await.clone();
                         let active_clone = active_call.clone();
                         let gui_tx_clone = gui_tx.clone();
                         let ctx_clone = egui_ctx.clone();
                         tokio::spawn(async move {
-                            if accept {
-                                // Passive ringing: probe + 407 chỉ chạy KHI user bấm Nghe
-                                // (invite tới không chạm gì để khỏi xung đột mobile).
-                                let need_probe = active_clone
-                                    .lock()
-                                    .await
-                                    .as_ref()
-                                    .map(|s| !s.is_caller && !s.ringing_sent)
-                                    .unwrap_or(false);
-                                if need_probe {
-                                    // Gửi 407 ringing trước.
-                                    let (cid, caller, grp, gid, imei) = {
-                                        let g = active_clone.lock().await;
-                                        match g.as_ref() {
-                                            Some(s) => (
-                                                s.call_id,
-                                                s.partner_id.clone(),
-                                                s.is_group,
-                                                s.group_id_u32,
-                                                s_snap.imei.clone(),
-                                            ),
-                                            None => return,
-                                        }
-                                    };
-                                    if grp && gid != 0 {
-                                        let g = active_clone.lock().await;
-                                        let host = g
-                                            .as_ref()
-                                            .map(|s| s.group_host_call.clone())
-                                            .unwrap_or_default();
-                                        drop(g);
-                                        let host_val: Value = host
-                                            .parse::<u64>()
-                                            .map(|n| json!(n))
-                                            .unwrap_or_else(|_| json!(host));
-                                        let gid_str = active_clone
-                                            .lock()
-                                            .await
-                                            .as_ref()
-                                            .map(|s| {
-                                                // group_id dạng số; server nhận cả string.
-                                                gid.to_string()
+                            struct ProbeInputs {
+                                cid: i64,
+                                audio_gen: u64,
+                                caller: String,
+                                grp: bool,
+                                gid: u32,
+                                host: String,
+                                relay_src: Value,
+                                from_u: u32,
+                                part_u: u32,
+                                is_vid: bool,
+                                sess_raw: String,
+                                need_probe: bool,
+                            }
+                            let probe_res = {
+                                let mut g = active_clone.lock().await;
+                                match g.as_mut() {
+                                    Some(s)
+                                        if expected_call_id.is_none_or(|exp| s.call_id == exp) =>
+                                    {
+                                        if s.is_caller {
+                                            Err("Cuộc gọi hiện tại là cuộc gọi đi, không thể trả lời như cuộc gọi đến".to_string())
+                                        } else if s.is_connected {
+                                            Err("Cuộc gọi đã được kết nối".to_string())
+                                        } else if s.answer_in_progress {
+                                            Err("Đang xử lý yêu cầu trả lời cuộc gọi này"
+                                                .to_string())
+                                        } else {
+                                            let need_probe = accept && !s.ringing_sent;
+                                            s.answer_in_progress = true;
+                                            Ok(ProbeInputs {
+                                                cid: s.call_id,
+                                                audio_gen: s.audio_gen,
+                                                caller: s.partner_id.clone(),
+                                                grp: s.is_native_group,
+                                                gid: s.group_id_u32,
+                                                host: s.group_host_call.clone(),
+                                                relay_src: s.invite_payload.clone(),
+                                                from_u: s.from_uid_u32,
+                                                part_u: s.partner_uid_u32,
+                                                is_vid: s.is_video,
+                                                sess_raw: s.sess_id.clone(),
+                                                need_probe,
                                             })
-                                            .unwrap_or_default();
-                                        let req_12439 = json!({
-                                            "calleeId": host_val,
-                                            "hostCall": host_val,
-                                            "callId": cid,
-                                            "groupId": gid_str,
-                                            "status": 0,
-                                            "imei": imei,
-                                        });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12439, &req_12439).await;
+                                        }
                                     }
-                                    let req_407 = json!({
-                                        "callerId": caller,
-                                        "callId": cid,
+                                    _ => {
+                                        Err("Cuộc gọi không còn hoạt động hoặc call_id không khớp"
+                                            .to_string())
+                                    }
+                                }
+                            };
+                            let probe_in = match probe_res {
+                                Ok(p) => p,
+                                Err(msg) => {
+                                    if let Some(tx) = ack {
+                                        let _ = tx.send(Err(msg));
+                                    }
+                                    return;
+                                }
+                            };
+
+                            let probe_out = if probe_in.need_probe {
+                                let imei = s_snap.imei.clone();
+                                if probe_in.grp && probe_in.gid != 0 {
+                                    let host_val: Value = probe_in
+                                        .host
+                                        .parse::<u64>()
+                                        .map(|n| json!(n))
+                                        .unwrap_or_else(|_| json!(probe_in.host));
+                                    let req_12439 = json!({
+                                        "calleeId": host_val,
+                                        "hostCall": host_val,
+                                        "callId": probe_in.cid,
+                                        "groupId": probe_in.gid.to_string(),
                                         "status": 0,
                                         "imei": imei,
                                     });
-                                    let _ = dispatch_send_signal(&s_snap, 407, &req_407).await;
-                                    // Probe UDP relay + ZRTP (logic cũ chuyển từ invite sang).
-                                    let (
-                                        relay_src,
-                                        from_u,
-                                        part_u,
-                                        is_vid,
-                                        sess_raw,
-                                        grp_u32,
-                                    ) = {
-                                        let g = active_clone.lock().await;
-                                        match g.as_ref() {
-                                            Some(s) => (
-                                                s.invite_payload.clone(),
-                                                s.from_uid_u32,
-                                                s.partner_uid_u32,
-                                                s.is_video,
-                                                s.sess_id.clone(),
-                                                s.group_id_u32,
-                                            ),
-                                            None => return,
-                                        }
-                                    };
-                                    let (
-                                        udp_rtp_sock,
-                                        udp_rtcp_sock,
-                                        keepalive_abort,
-                                        zrtp_probe,
-                                    ) = start_zrtp_udp_relay_session_with_probe(
-                                        &relay_src,
-                                        from_u,
-                                        part_u,
-                                        cid as u32,
+                                    let _ = dispatch_send_signal(&s_snap, 12439, &req_12439).await;
+                                }
+                                let req_407 = json!({
+                                    "callerId": probe_in.caller,
+                                    "callId": probe_in.cid,
+                                    "status": 0,
+                                    "imei": imei,
+                                });
+                                let _ = dispatch_send_signal(&s_snap, 407, &req_407).await;
+                                let (udp_rtp_sock, udp_rtcp_sock, keepalive_abort, zrtp_probe) =
+                                    start_zrtp_udp_relay_session_with_probe(
+                                        &probe_in.relay_src,
+                                        probe_in.from_u,
+                                        probe_in.part_u,
+                                        probe_in.cid as u32,
                                         false,
-                                        &sess_raw,
-                                        if grp && grp_u32 != 0 {
-                                            Some(grp_u32)
+                                        &probe_in.sess_raw,
+                                        if probe_in.grp && probe_in.gid != 0 {
+                                            Some(probe_in.gid)
                                         } else {
                                             None
                                         },
                                     )
                                     .await;
-                                    let (
-                                        mut rtp_ip,
-                                        mut rtcp_ip,
-                                        sess_from_inv,
-                                        _codec,
-                                        _caller_ext,
-                                    ) = build_pure_rust_invite_fields_with_probe(
-                                        &relay_src,
-                                        is_vid,
+                                let (mut rtp_ip, mut rtcp_ip, sess_from_inv, _codec, _caller_ext) =
+                                    build_pure_rust_invite_fields_with_probe(
+                                        &probe_in.relay_src,
+                                        probe_in.is_vid,
                                         Some(zrtp_probe.local_port),
                                         Some(&zrtp_probe),
                                     );
-                                    if rtp_ip.is_empty() {
-                                        if let Some(sel) = &zrtp_probe.selected_rtp {
-                                            rtp_ip = sel.clone();
-                                            rtcp_ip = sel.clone();
-                                        }
-                                    }
-                                    let sess_id = if !sess_raw.is_empty() {
-                                        sess_raw
-                                    } else {
-                                        sess_from_inv
-                                    };
-                                    let extend_str = build_callee_extend_data(
-                                        &rtp_ip,
-                                        &rtcp_ip,
-                                        is_vid,
-                                        Some(zrtp_probe.local_port),
-                                        Some(&zrtp_probe),
-                                    );
-                                    let mut g = active_clone.lock().await;
-                                    if let Some(st) = g.as_mut() {
-                                        if st.call_id == cid {
-                                            st.sess_id = sess_id;
-                                            if !rtp_ip.is_empty() {
-                                                st.rtp_ip = rtp_ip;
-                                                st.rtcp_ip = rtcp_ip;
-                                            }
-                                            st.extend_data = extend_str;
-                                            st.relay_token = zrtp_probe.token;
-                                            st.server_tokens = zrtp_probe.server_tokens;
-                                            st.udp_rtp_sock = udp_rtp_sock;
-                                            st.udp_rtcp_sock = udp_rtcp_sock;
-                                            st.keepalive_abort = keepalive_abort;
-                                            st.ringing_sent = true;
-                                        }
+                                if rtp_ip.is_empty() {
+                                    if let Some(sel) = &zrtp_probe.selected_rtp {
+                                        rtp_ip = sel.clone();
+                                        rtcp_ip = sel.clone();
                                     }
                                 }
-                            }
+                                let sess_id = if !probe_in.sess_raw.is_empty() {
+                                    probe_in.sess_raw
+                                } else {
+                                    sess_from_inv
+                                };
+                                let extend_str = build_callee_extend_data(
+                                    &rtp_ip,
+                                    &rtcp_ip,
+                                    probe_in.is_vid,
+                                    Some(zrtp_probe.local_port),
+                                    Some(&zrtp_probe),
+                                );
+                                Some((
+                                    sess_id,
+                                    rtp_ip,
+                                    rtcp_ip,
+                                    extend_str,
+                                    zrtp_probe,
+                                    udp_rtp_sock,
+                                    udp_rtcp_sock,
+                                    keepalive_abort,
+                                ))
+                            } else {
+                                None
+                            };
+
                             let mut guard = active_clone.lock().await;
                             eprintln!(
-                                "[call] AnswerCall accept={} guard={}",
+                                "[call] AnswerCall accept={} expected={:?} guard={}",
                                 accept,
-                                guard.as_ref().map(|st| format!(
-                                    "call_id={} connected={} ringing_sent={}",
-                                    st.call_id, st.is_connected, st.ringing_sent
-                                )).unwrap_or_else(|| "None".into())
+                                expected_call_id,
+                                guard
+                                    .as_ref()
+                                    .map(|st| format!(
+                                        "call_id={} connected={} ringing_sent={}",
+                                        st.call_id, st.is_connected, st.ringing_sent
+                                    ))
+                                    .unwrap_or_else(|| "None".into())
                             );
-                            if let Some(ref mut st) = *guard {
-                                let call_id = st.call_id;
-                                let caller_id = st.partner_id.clone();
-                                let thread_id = st.thread_id.clone();
-                                let rtp_ip = st.rtp_ip.clone();
-                                let rtcp_ip = st.rtcp_ip.clone();
-                                let sess_id = st.sess_id.clone();
-                                let ext = st.extend_data.clone();
-                                let is_group = st.is_group;
-                                let is_video = st.is_video;
-                                let group_host_call = st.group_host_call.clone();
-                                let group_partners_str = st.group_partners_str.clone();
-                                let codec_str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n";
-
-                                if accept {
-                                    st.is_connected = true;
-                                    st.started_at = std::time::Instant::now();
-                                    if let (Some(rsock), Ok(target)) = (
-                                        &st.udp_rtp_sock,
-                                        st.rtp_ip.parse::<std::net::SocketAddr>(),
-                                    ) {
-                                        if st.is_group {
-                                            let pkt_gp = build_zrtp_group_ping_packet(
-                                                st.from_uid_u32,
-                                                st.relay_token,
-                                                st.call_id as u32,
-                                                st.group_id_u32,
-                                                &st.sess_id,
-                                            );
-                                            let _ = rsock.try_send_to(&pkt_gp, target);
-                                            let pkt_lay = build_zrtp_group_video_layers_packet(
-                                                st.from_uid_u32,
-                                                st.relay_token,
-                                                if cam_start_off { 0 } else { 1 },
-                                            );
-                                            let _ = rsock.try_send_to(&pkt_lay, target);
-                                            let mut sub_uids = st.group_active_uids.clone();
-                                            if st.partner_uid_u32 != 0
-                                                && !sub_uids.contains(&st.partner_uid_u32)
-                                            {
-                                                sub_uids.push(st.partner_uid_u32);
-                                            }
-                                            if !sub_uids.is_empty() {
-                                                let pkt_sub =
-                                                    build_zrtp_group_subscribe_video_packet(
-                                                        st.from_uid_u32,
-                                                        st.relay_token,
-                                                        1,
-                                                        &sub_uids,
-                                                    );
-                                                let _ = rsock.try_send_to(&pkt_sub, target);
-                                            }
-                                        } else {
-                                            let pkt_p = build_zrtp_ping_packet(
-                                                st.from_uid_u32,
-                                                st.relay_token,
-                                                &st.sess_id,
-                                            );
-                                            let _ = rsock.try_send_to(&pkt_p, target);
-                                        }
-                                    }
-                                    if st.is_group {
-                                        crate::media::set_group_srtp_key(
-                                            Some(st.sess_id.clone()),
-                                            true,
-                                        );
-                                    } else {
-                                        crate::media::set_group_srtp_key(None, false);
-                                    }
-                                    match crate::media::MediaHandle::start_with_sockets(
-                                        st.rtp_ip.clone(),
-                                        st.rtcp_ip.clone(),
-                                        st.from_uid_u32,
-                                        st.partner_uid_u32,
-                                        st.is_caller,
-                                        st.relay_token,
-                                        st.udp_rtp_sock.clone(),
-                                        st.udp_rtcp_sock.clone(),
-                                        0,
-                                        st.is_video,
-                                        Some(gui_tx_clone.clone()),
-                                        Some(ctx_clone.clone()),
-                                    ) {
-                                        Ok(m) => {
-                                            if cam_start_off {
-                                                st.cam_enabled = false;
-                                                m.set_cam_enabled(false);
-                                            }
-                                            st.media = Some(m);
-                                        }
-                                        Err(e) => {
-                                            eprintln!("media start failed: {e}");
-                                            if let Ok(sess) = crate::audio::AudioHandle::start() {
-                                                st.audio = Some(sess);
-                                            }
-                                        }
-                                    }
-                                    let _ = gui_tx_clone
-                                        .send(GuiEvent::CallStateChanged("connected".into()));
-                                    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                        "🟢 Đang trong cuộc gọi với {}",
-                                        st.partner_name
-                                    )));
-                                } else {
-                                    let partner_id = st.thread_id.clone();
-                                    let was_video = st.is_video;
-                                    *guard = None;
-                                    let _ = gui_tx_clone
-                                        .send(GuiEvent::CallStateChanged("free".into()));
-                                    let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                        client_message_id: String::new(),
-                                        thread_id: partner_id,
-                                        text: if was_video {
-                                            "📹 Cuộc gọi video đến (Đã từ chối)".into()
-                                        } else {
-                                            "📞 Cuộc gọi đến (Đã từ chối)".into()
-                                        },
-                                        msg_id: format!("call_{}", crate::login::unix_now()),
-                                    });
+                            let Some(ref mut st) = *guard else {
+                                if let Some((_, _, _, _, _, _, _, Some(tx))) = probe_out {
+                                    let _ = tx.send(true);
                                 }
-                                drop(guard);
-                                ctx_clone.request_repaint();
+                                if let Some(tx) = ack {
+                                    let _ =
+                                        tx.send(Err("Cuộc gọi đã kết thúc trước khi xử lý".into()));
+                                }
+                                return;
+                            };
+                            if st.call_id != probe_in.cid
+                                || st.audio_gen != probe_in.audio_gen
+                                || expected_call_id.is_some_and(|exp| st.call_id != exp)
+                                || st.is_caller
+                                || st.is_connected
+                            {
+                                if let Some((_, _, _, _, _, _, _, Some(tx))) = probe_out {
+                                    let _ = tx.send(true);
+                                }
+                                if let Some(tx) = ack {
+                                    let _ = tx
+                                        .send(Err("Cuộc gọi đã thay đổi trước khi trả lời".into()));
+                                }
+                                return;
+                            }
+                            if let Some((
+                                sess_id,
+                                rtp_ip,
+                                rtcp_ip,
+                                extend_str,
+                                zrtp_probe,
+                                udp_rtp_sock,
+                                udp_rtcp_sock,
+                                keepalive_abort,
+                            )) = probe_out
+                            {
+                                st.sess_id = sess_id;
+                                if !rtp_ip.is_empty() {
+                                    st.rtp_ip = rtp_ip;
+                                    st.rtcp_ip = rtcp_ip;
+                                }
+                                st.extend_data = extend_str;
+                                st.relay_token = zrtp_probe.token;
+                                st.server_tokens = zrtp_probe.server_tokens;
+                                st.udp_rtp_sock = udp_rtp_sock;
+                                st.udp_rtcp_sock = udp_rtcp_sock;
+                                st.keepalive_abort = keepalive_abort;
+                                st.ringing_sent = true;
+                            }
 
-                                if is_group {
-                                    let clean_gid = thread_id
-                                        .trim_start_matches("group_")
-                                        .trim_start_matches('g')
-                                        .trim_start_matches('G')
-                                        .to_string();
-                                    let host_val: Value = group_host_call
-                                        .parse::<u64>()
-                                        .map(|n| json!(n))
-                                        .unwrap_or_else(|_| json!(caller_id));
-                                    let grp_call_type_wire: u8 = if is_video { 1 } else { 0 };
-                                    let partners_val = if group_partners_str.is_empty() {
-                                        "[]".to_string()
+                            let call_id = st.call_id;
+                            let audio_gen = st.audio_gen;
+                            let caller_id = st.partner_id.clone();
+                            let thread_id = st.thread_id.clone();
+                            let ev_tid = if thread_id.is_empty() {
+                                caller_id.clone()
+                            } else {
+                                thread_id.clone()
+                            };
+                            let ev_tx = gui_tx_clone.with_call_meta(Some(call_id), Some(ev_tid));
+                            let rtp_ip = st.rtp_ip.clone();
+                            let rtcp_ip = st.rtcp_ip.clone();
+                            let sess_id = st.sess_id.clone();
+                            let ext = st.extend_data.clone();
+                            let is_group = st.is_native_group;
+                            let is_video = st.is_video;
+                            let group_host_call = st.group_host_call.clone();
+                            let group_partners_str = st.group_partners_str.clone();
+                            let codec_str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000/1\",\"payload\":112}]\n";
+
+                            if !accept {
+                                let partner_id = st.thread_id.clone();
+                                let was_video = st.is_video;
+                                let declined = guard.take();
+                                drop(guard);
+                                drop(declined);
+                                let _ = ev_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                let _ = ev_tx.send(GuiEvent::MessageSent {
+                                    client_message_id: String::new(),
+                                    thread_id: partner_id,
+                                    text: if was_video {
+                                        "📹 Cuộc gọi video đến (Đã từ chối)".into()
                                     } else {
-                                        group_partners_str.clone()
-                                    };
-                                    if accept {
+                                        "📞 Cuộc gọi đến (Đã từ chối)".into()
+                                    },
+                                    msg_id: format!("call_{}", crate::login::unix_now()),
+                                });
+                                ctx_clone.request_repaint();
+                                let decline_res: Result<(), String> = match tokio::time::timeout(
+                                    std::time::Duration::from_secs(40),
+                                    async {
+                                        let group_res = if is_group {
+                                            let clean_gid = thread_id
+                                                .trim_start_matches("group_")
+                                                .trim_start_matches('g')
+                                                .trim_start_matches('G')
+                                                .to_string();
+                                            let host_val: Value = group_host_call
+                                                .parse::<u64>()
+                                                .map(|n| json!(n))
+                                                .unwrap_or_else(|_| json!(caller_id));
+                                            let grp_call_type_wire: u8 =
+                                                if is_video { 1 } else { 0 };
+                                            let partners_val = if group_partners_str.is_empty() {
+                                                "[]".to_string()
+                                            } else {
+                                                group_partners_str.clone()
+                                            };
+                                            let req_12437 = json!({
+                                                "calleeId": host_val,
+                                                "callId": call_id,
+                                                "callType": grp_call_type_wire,
+                                                "hostCall": host_val,
+                                                "status": 3,
+                                                "data": "",
+                                                "partners": partners_val,
+                                                "groupId": clean_gid
+                                            });
+                                            check_signal_response(
+                                                &dispatch_send_signal(&s_snap, 12437, &req_12437)
+                                                    .await,
+                                                12437,
+                                            )
+                                        } else {
+                                            Ok(())
+                                        };
+                                        let req_402 = json!({
+                                            "callerId": caller_id,
+                                            "callId": call_id,
+                                            "status": 3,
+                                            "codec": codec_str,
+                                            "rtcpAddress": rtcp_ip,
+                                            "rtpAddress": rtp_ip,
+                                            "session_id": sess_id,
+                                        });
+                                        let res_402 = check_signal_response(
+                                            &dispatch_send_signal(&s_snap, 402, &req_402).await,
+                                            402,
+                                        );
+                                        group_res.and(res_402)
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(res) => res,
+                                    Err(_) => {
+                                        Err("Quá thời gian gửi tín hiệu từ chối cuộc gọi (40s)"
+                                            .into())
+                                    }
+                                };
+                                if let Some(tx) = ack {
+                                    let _ = tx.send(decline_res);
+                                }
+                                return;
+                            }
+
+                            drop(guard);
+
+                            let group_meta = if is_group {
+                                let clean_gid = thread_id
+                                    .trim_start_matches("group_")
+                                    .trim_start_matches('g')
+                                    .trim_start_matches('G')
+                                    .to_string();
+                                let host_val: Value = group_host_call
+                                    .parse::<u64>()
+                                    .map(|n| json!(n))
+                                    .unwrap_or_else(|_| json!(caller_id));
+                                let grp_call_type_wire: u8 = if is_video { 1 } else { 0 };
+                                let partners_val = if group_partners_str.is_empty() {
+                                    "[]".to_string()
+                                } else {
+                                    group_partners_str.clone()
+                                };
+                                Some((clean_gid, host_val, grp_call_type_wire, partners_val))
+                            } else {
+                                None
+                            };
+
+                            let still_owns_invite = || async {
+                                let g = active_clone.lock().await;
+                                g.as_ref().is_some_and(|st| {
+                                    st.call_id == call_id
+                                        && st.audio_gen == audio_gen
+                                        && !st.is_caller
+                                        && !st.is_connected
+                                })
+                            };
+
+                            let progress_state = std::sync::Arc::new(std::sync::Mutex::new(
+                                AnswerSignalProgress::default(),
+                            ));
+                            let progress_in = progress_state.clone();
+                            let sig_res: Result<(), AnswerSigError> = match tokio::time::timeout(
+                                std::time::Duration::from_secs(40),
+                                async {
+                                    if let Some((
+                                        ref clean_gid,
+                                        ref host_val,
+                                        grp_call_type_wire,
+                                        ref partners_val,
+                                    )) = group_meta
+                                    {
                                         let ans_extra = json!({
                                             "codec": codec_str,
                                             "extendData": ext,
@@ -3358,8 +4320,24 @@ impl CallBridge {
                                             "groupId": clean_gid,
                                             "data": serde_json::to_string(&ans_extra).unwrap_or_default()
                                         });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12436, &req_12436).await;
+                                        if let Ok(mut p) = progress_in.lock() {
+                                            p.attempted_12436 = true;
+                                        }
+                                        check_answer_signal_response(
+                                            &dispatch_send_signal(&s_snap, 12436, &req_12436)
+                                                .await,
+                                            12436,
+                                        )?;
+                                        if let Ok(mut p) = progress_in.lock() {
+                                            p.joined_12436 = true;
+                                        }
+                                        if !still_owns_invite().await {
+                                            return Err(AnswerSigError {
+                                                message: "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                    .into(),
+                                                indeterminate: false,
+                                            });
+                                        }
                                         let req_12043 = json!({
                                             "callId": call_id,
                                             "groupId": clean_gid,
@@ -3367,8 +4345,24 @@ impl CallBridge {
                                             "status": 0,
                                             "session": sess_id
                                         });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12043, &req_12043).await;
+                                        if let Ok(mut p) = progress_in.lock() {
+                                            p.attempted_12043 = true;
+                                        }
+                                        check_answer_signal_response(
+                                            &dispatch_send_signal(&s_snap, 12043, &req_12043)
+                                                .await,
+                                            12043,
+                                        )?;
+                                        if let Ok(mut p) = progress_in.lock() {
+                                            p.joined_12043 = true;
+                                        }
+                                        if !still_owns_invite().await {
+                                            return Err(AnswerSigError {
+                                                message: "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                    .into(),
+                                                indeterminate: false,
+                                            });
+                                        }
                                         let req_12098 = json!({
                                             "callId": call_id,
                                             "hostCall": host_val,
@@ -3377,59 +4371,260 @@ impl CallBridge {
                                             "videoState": if is_video && !cam_start_off { 1 } else { 0 },
                                             "params": ""
                                         });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12098, &req_12098).await;
-                                    } else {
-                                        let req_12437 = json!({
-                                            "calleeId": host_val,
-                                            "callId": call_id,
-                                            "callType": grp_call_type_wire,
-                                            "hostCall": host_val,
-                                            "status": 3,
-                                            "data": "",
-                                            "partners": partners_val,
-                                            "groupId": clean_gid
+                                        check_answer_signal_response(
+                                            &dispatch_send_signal(&s_snap, 12098, &req_12098)
+                                                .await,
+                                            12098,
+                                        )?;
+                                        if !still_owns_invite().await {
+                                            return Err(AnswerSigError {
+                                                message: "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                    .into(),
+                                                indeterminate: false,
+                                            });
+                                        }
+                                    } else if !still_owns_invite().await {
+                                        return Err(AnswerSigError {
+                                            message: "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                                .into(),
+                                            indeterminate: false,
                                         });
-                                        let _ =
-                                            dispatch_send_signal(&s_snap, 12437, &req_12437).await;
+                                    }
+                                    let mut req_402 = json!({
+                                        "callerId": caller_id,
+                                        "callId": call_id,
+                                        "status": 0,
+                                        "codec": codec_str,
+                                        "rtcpAddress": rtcp_ip,
+                                        "rtpAddress": rtp_ip,
+                                        "session_id": sess_id,
+                                    });
+                                    if !ext.is_empty() {
+                                        req_402["extendData"] = json!(ext);
+                                        req_402["subCommand"] = json!(3);
+                                    }
+                                    if let Ok(mut p) = progress_in.lock() {
+                                        p.attempted_402 = true;
+                                    }
+                                    check_answer_signal_response(
+                                        &dispatch_send_signal(&s_snap, 402, &req_402).await,
+                                        402,
+                                    )?;
+                                    if let Ok(mut p) = progress_in.lock() {
+                                        p.succeeded_402 = true;
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(AnswerSigError {
+                                    message: "Quá thời gian gửi tín hiệu trả lời cuộc gọi (40s)"
+                                        .into(),
+                                    indeterminate: true,
+                                }),
+                            };
+                            let progress = progress_state.lock().map(|p| *p).unwrap_or_default();
+
+                            let mut guard = active_clone.lock().await;
+                            let matches_call = guard.as_ref().is_some_and(|st| {
+                                st.call_id == call_id
+                                    && st.audio_gen == audio_gen
+                                    && !st.is_caller
+                                    && !st.is_connected
+                            });
+                            if !matches_call {
+                                drop(guard);
+                                let teardown_indeterminate =
+                                    sig_res.as_ref().err().is_some_and(|e| e.indeterminate);
+                                send_answer_teardown_signals(AnswerTeardownParams {
+                                    s_snap: &s_snap,
+                                    caller_id: &caller_id,
+                                    call_id,
+                                    codec_str,
+                                    rtcp_ip: &rtcp_ip,
+                                    rtp_ip: &rtp_ip,
+                                    sess_id: &sess_id,
+                                    group_meta: group_meta.as_ref(),
+                                    progress,
+                                    indeterminate: teardown_indeterminate,
+                                })
+                                .await;
+                                if let Some(tx) = ack {
+                                    let _ = tx.send(Err(
+                                        "Cuộc gọi đã kết thúc hoặc bị thay thế trong khi trả lời"
+                                            .into(),
+                                    ));
+                                }
+                                return;
+                            }
+                            if let Err(sig_err) = sig_res {
+                                let abandoned = guard.take();
+                                drop(guard);
+                                send_answer_teardown_signals(AnswerTeardownParams {
+                                    s_snap: &s_snap,
+                                    caller_id: &caller_id,
+                                    call_id,
+                                    codec_str,
+                                    rtcp_ip: &rtcp_ip,
+                                    rtp_ip: &rtp_ip,
+                                    sess_id: &sess_id,
+                                    group_meta: group_meta.as_ref(),
+                                    progress,
+                                    indeterminate: sig_err.indeterminate,
+                                })
+                                .await;
+                                drop(abandoned);
+                                let _ = ev_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                let _ = ev_tx.send(GuiEvent::CallRejected {
+                                    code: -1,
+                                    reason: sig_err.message.clone(),
+                                });
+                                ctx_clone.request_repaint();
+                                if let Some(tx) = ack {
+                                    let _ = tx.send(Err(sig_err.message));
+                                }
+                                return;
+                            }
+
+                            if let Some(ref mut st) = *guard {
+                                st.is_connected = true;
+                                st.answer_in_progress = false;
+                                st.started_at = std::time::Instant::now();
+                                if cam_start_off {
+                                    st.cam_enabled = false;
+                                }
+                                crate::media::set_active_media_call_owner(
+                                    Some(call_id),
+                                    st.audio_gen,
+                                );
+                                if let (Some(rsock), Ok(target)) =
+                                    (&st.udp_rtp_sock, st.rtp_ip.parse::<std::net::SocketAddr>())
+                                {
+                                    if st.is_native_group {
+                                        let pkt_gp = build_zrtp_group_ping_packet(
+                                            st.from_uid_u32,
+                                            st.relay_token,
+                                            st.call_id as u32,
+                                            st.group_id_u32,
+                                            &st.sess_id,
+                                        );
+                                        let _ = rsock.try_send_to(&pkt_gp, target);
+                                        let pkt_lay = build_zrtp_group_video_layers_packet(
+                                            st.from_uid_u32,
+                                            st.relay_token,
+                                            if st.cam_enabled { 1 } else { 0 },
+                                        );
+                                        let _ = rsock.try_send_to(&pkt_lay, target);
+                                        let mut sub_uids = st.group_active_uids.clone();
+                                        if st.partner_uid_u32 != 0
+                                            && !sub_uids.contains(&st.partner_uid_u32)
+                                        {
+                                            sub_uids.push(st.partner_uid_u32);
+                                        }
+                                        if !sub_uids.is_empty() {
+                                            let pkt_sub = build_zrtp_group_subscribe_video_packet(
+                                                st.from_uid_u32,
+                                                st.relay_token,
+                                                1,
+                                                &sub_uids,
+                                            );
+                                            let _ = rsock.try_send_to(&pkt_sub, target);
+                                        }
+                                    } else {
+                                        let pkt_p = build_zrtp_ping_packet(
+                                            st.from_uid_u32,
+                                            st.relay_token,
+                                            &st.sess_id,
+                                        );
+                                        let _ = rsock.try_send_to(&pkt_p, target);
                                     }
                                 }
-
-                                let mut req_402 = json!({
-                                    "callerId": caller_id,
-                                    "callId": call_id,
-                                    "status": if accept { 0 } else { 3 },
-                                    "codec": codec_str,
-                                    "rtcpAddress": rtcp_ip,
-                                    "rtpAddress": rtp_ip,
-                                    "session_id": sess_id,
-                                });
-                                if accept && !ext.is_empty() {
-                                    req_402["extendData"] = json!(ext);
-                                    req_402["subCommand"] = json!(3);
+                                if st.is_native_group {
+                                    crate::media::set_group_srtp_key(
+                                        Some(st.sess_id.clone()),
+                                        true,
+                                    );
+                                } else {
+                                    crate::media::set_group_srtp_key(None, false);
                                 }
-                                let _ = dispatch_send_signal(&s_snap, 402, &req_402).await;
+                                match crate::media::MediaHandle::start_with_sockets(
+                                    st.rtp_ip.clone(),
+                                    st.rtcp_ip.clone(),
+                                    st.from_uid_u32,
+                                    st.partner_uid_u32,
+                                    st.is_caller,
+                                    st.relay_token,
+                                    st.udp_rtp_sock.clone(),
+                                    st.udp_rtcp_sock.clone(),
+                                    0,
+                                    st.is_video,
+                                    Some(ev_tx.clone()),
+                                    Some(ctx_clone.clone()),
+                                    st.audio_gen,
+                                ) {
+                                    Ok(m) => {
+                                        m.set_mic_muted(!st.mic_enabled);
+                                        if !st.cam_enabled {
+                                            m.set_cam_enabled(false);
+                                        }
+                                        st.media = Some(m);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("media start failed: {e}");
+                                        if let Ok(sess) = crate::audio::AudioHandle::start() {
+                                            st.audio = Some(sess);
+                                        }
+                                    }
+                                }
+                                let _ = ev_tx.send(GuiEvent::CallStateChanged("connected".into()));
+                                let _ = ev_tx.send(GuiEvent::StatusUpdate(format!(
+                                    "🟢 Đang trong cuộc gọi với {}",
+                                    st.partner_name
+                                )));
+                            }
+                            drop(guard);
+                            ctx_clone.request_repaint();
+                            if let Some(tx) = ack {
+                                let _ = tx.send(Ok(()));
                             }
                         });
                     }
 
                     CallEngineCmd::SetMediaState {
+                        expected_call_id,
                         is_on_mic,
                         is_on_cam,
+                        ack,
                     } => {
                         let s_snap = session.lock().await.clone();
                         let mut guard = active_call.lock().await;
+                        let matched = guard
+                            .as_ref()
+                            .is_some_and(|st| expected_call_id.is_none_or(|exp| st.call_id == exp));
+                        if !matched {
+                            if let Some(tx) = ack {
+                                let _ = tx.send(None);
+                            }
+                            continue;
+                        }
                         if let Some(ref mut st) = *guard {
-                            st.is_video = st.is_video || is_on_cam;
-                            st.cam_enabled = is_on_cam;
-                            if st.media.is_none()
-                                && is_on_cam
-                                && can_upgrade_call_media(st)
-                            {
+                            let next_mic = is_on_mic.unwrap_or(st.mic_enabled);
+                            let next_cam = is_on_cam.unwrap_or(st.cam_enabled);
+                            st.mic_enabled = next_mic;
+                            st.is_video = st.is_video || next_cam;
+                            st.cam_enabled = next_cam;
+                            if st.media.is_none() && next_cam && can_upgrade_call_media(st) {
                                 let rtcp_addr = if st.rtcp_ip.trim().is_empty() {
                                     st.rtp_ip.clone()
                                 } else {
                                     st.rtcp_ip.clone()
+                                };
+                                let ev_tid = if st.thread_id.is_empty() {
+                                    st.partner_id.clone()
+                                } else {
+                                    st.thread_id.clone()
                                 };
                                 st.media = crate::media::MediaHandle::start_with_sockets(
                                     st.rtp_ip.clone(),
@@ -3442,34 +4637,35 @@ impl CallBridge {
                                     st.udp_rtcp_sock.clone(),
                                     0,
                                     true,
-                                    Some(gui_tx.clone()),
+                                    Some(gui_tx.with_call_meta(Some(st.call_id), Some(ev_tid))),
                                     Some(egui_ctx.clone()),
+                                    st.audio_gen,
                                 )
                                 .ok();
                             }
                             if let Some(media) = &st.media {
-                                media.set_mic_muted(!is_on_mic);
-                                media.set_cam_enabled(is_on_cam);
+                                media.set_mic_muted(!next_mic);
+                                media.set_cam_enabled(next_cam);
                             }
                             for leg in &st.extra_legs {
                                 if let Some(media) = &leg.media {
-                                    media.set_mic_muted(!is_on_mic);
-                                    media.set_cam_enabled(is_on_cam);
+                                    media.set_mic_muted(!next_mic);
+                                    media.set_cam_enabled(next_cam);
                                 }
                             }
-                            let is_group = st.is_group;
+                            let is_native_group = st.is_native_group;
                             let group_tid = st.thread_id.clone();
                             let group_host = st.group_host_call.clone();
                             let self_uid32 = st.from_uid_u32;
                             let group_cid = st.call_id;
-                            if is_group {
+                            if is_native_group {
                                 if let (Some(rsock), Ok(target)) =
                                     (&st.udp_rtp_sock, st.rtp_ip.parse::<std::net::SocketAddr>())
                                 {
                                     let pkt_lay = build_zrtp_group_video_layers_packet(
                                         st.from_uid_u32,
                                         st.relay_token,
-                                        if is_on_cam { 1 } else { 0 },
+                                        if next_cam { 1 } else { 0 },
                                     );
                                     let _ = rsock.try_send_to(&pkt_lay, target);
                                 }
@@ -3478,40 +4674,48 @@ impl CallBridge {
                             for leg in &st.extra_legs {
                                 targets.push((leg.partner_id.clone(), leg.call_id));
                             }
-                            tokio::spawn(async move {
-                                if is_group {
-                                    let clean_gid = group_tid
-                                        .trim_start_matches("group_")
-                                        .trim_start_matches('g')
-                                        .trim_start_matches('G')
-                                        .to_string();
-                                    let host_val: Value = group_host
-                                        .parse::<u64>()
-                                        .or_else(|_| clean_gid.parse::<u64>())
-                                        .map(|n| json!(n))
-                                        .unwrap_or_else(|_| json!(clean_gid));
-                                    let req_12098 = json!({
-                                        "callId": group_cid,
-                                        "hostCall": host_val,
-                                        "userId": self_uid32 as u64,
-                                        "callState": 3,
-                                        "audioState": if is_on_mic { 1 } else { 0 },
-                                        "videoState": if is_on_cam { 1 } else { 0 },
-                                        "params": ""
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 12098, &req_12098).await;
-                                }
-                                for (pid, cid) in targets {
-                                    let req_12006 = json!({
-                                        "calleeId": pid,
-                                        "callId": cid,
-                                        "isOnCam": if is_on_cam { 1 } else { 0 },
-                                        "isOnMic": if is_on_mic { 1 } else { 0 },
-                                        "data": ""
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 12006, &req_12006).await;
-                                }
-                            });
+                            drop(guard);
+                            if let Some(tx) = ack {
+                                let _ = tx.send(Some((next_mic, next_cam)));
+                            }
+                            if s_snap.login.is_some() {
+                                tokio::spawn(async move {
+                                    if is_native_group {
+                                        let clean_gid = group_tid
+                                            .trim_start_matches("group_")
+                                            .trim_start_matches('g')
+                                            .trim_start_matches('G')
+                                            .to_string();
+                                        let host_val: Value = group_host
+                                            .parse::<u64>()
+                                            .or_else(|_| clean_gid.parse::<u64>())
+                                            .map(|n| json!(n))
+                                            .unwrap_or_else(|_| json!(clean_gid));
+                                        let req_12098 = json!({
+                                            "callId": group_cid,
+                                            "hostCall": host_val,
+                                            "userId": self_uid32 as u64,
+                                            "callState": 3,
+                                            "audioState": if next_mic { 1 } else { 0 },
+                                            "videoState": if next_cam { 1 } else { 0 },
+                                            "params": ""
+                                        });
+                                        let _ =
+                                            dispatch_send_signal(&s_snap, 12098, &req_12098).await;
+                                    }
+                                    for (pid, cid) in targets {
+                                        let req_12006 = json!({
+                                            "calleeId": pid,
+                                            "callId": cid,
+                                            "isOnCam": if next_cam { 1 } else { 0 },
+                                            "isOnMic": if next_mic { 1 } else { 0 },
+                                            "data": ""
+                                        });
+                                        let _ =
+                                            dispatch_send_signal(&s_snap, 12006, &req_12006).await;
+                                    }
+                                });
+                            }
                         }
                     }
 
@@ -3593,150 +4797,138 @@ impl CallBridge {
                                     "groupId": clean_gid
                                 });
                                 let _ = dispatch_send_signal(&s_snap, 12435, &req_12435).await;
-                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                    "📨 Đã mời thêm {} thành viên vào cuộc gọi nhóm",
-                                    user_ids.len()
-                                )));
+                                let _ = gui_tx_clone
+                                    .with_call_meta(Some(call_id), Some(thread_id))
+                                    .send(GuiEvent::StatusUpdate(format!(
+                                        "📨 Đã mời thêm {} thành viên vào cuộc gọi nhóm",
+                                        user_ids.len()
+                                    )));
                                 ctx_clone.request_repaint();
                             });
                         }
                     }
 
-                    CallEngineCmd::EndCall => {
-                        let s_snap = session.lock().await.clone();
-                        let taken = active_call.lock().await.take();
-                        if let Some(mut st) = taken {
-                            let duration_sec = if st.is_connected {
-                                st.started_at.elapsed().as_secs()
-                            } else {
-                                0
-                            };
-                            let thread_id = st.thread_id.clone();
-                            let partner_id = st.partner_id.clone();
-                            let call_id = st.call_id;
-                            let call_type = CallType::from_flags(st.is_video, st.is_group) as u8;
-                            let leg_call_type: u8 = if st.is_video { 3 } else { 1 };
-                            let rtp_ip = st.rtp_ip.clone();
-                            let rtcp_ip = st.rtcp_ip.clone();
-                            let sess_id = st.sess_id.clone();
-                            let is_group = st.is_group;
-                            let is_caller = st.is_caller;
-                            let is_connected = st.is_connected;
-                            let group_host_call = st.group_host_call.clone();
-                            let group_partners_str = st.group_partners_str.clone();
-                            let extra_hangup: Vec<(String, i64, bool)> = st
-                                .extra_legs
-                                .drain(..)
-                                .map(|l| (l.partner_id.clone(), l.call_id, l.is_connected))
-                                .collect();
-
-                            if !thread_id.is_empty() {
-                                let is_vid_call = matches!(
-                                    call_type,
-                                    x if x == CallType::DirectVideo as u8 || x == CallType::GroupVideo as u8
-                                );
-                                let label = match (is_caller, is_vid_call) {
-                                    (true, true) => {
-                                        format!("📹 Cuộc gọi video đi ({duration_sec}s)")
-                                    }
-                                    (true, false) => format!("📞 Cuộc gọi đi ({duration_sec}s)"),
-                                    (false, true) => {
-                                        format!("📹 Cuộc gọi video đến ({duration_sec}s)")
-                                    }
-                                    (false, false) => format!("📞 Cuộc gọi đến ({duration_sec}s)"),
-                                };
-                                let _ = gui_tx.send(GuiEvent::MessageSent {
-                                    client_message_id: String::new(),
-                                    thread_id: thread_id.clone(),
-                                    text: label,
-                                    msg_id: format!("call_{}", crate::login::unix_now()),
-                                });
-                            }
-                            let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
-                            egui_ctx.request_repaint();
-
-                            tokio::spawn(async move {
-                                if is_group {
-                                    let clean_gid = thread_id
-                                        .trim_start_matches("group_")
-                                        .trim_start_matches('g')
-                                        .trim_start_matches('G')
-                                        .to_string();
-                                    let grp_call_type_wire: u8 =
-                                        if call_type == CallType::GroupVideo as u8 {
-                                            1
+                    CallEngineCmd::EndCall {
+                        expected_call_id,
+                        expected_dial_id,
+                        ack,
+                    } => {
+                        let session_clone = session.clone();
+                        let active_clone = active_call.clone();
+                        let pd_clone = pending_dials.clone();
+                        let reserved_clone = reserved_dials_worker.clone();
+                        let gui_tx_clone = gui_tx.clone();
+                        let ctx_clone = egui_ctx.clone();
+                        tokio::spawn(async move {
+                            let s_snap = session_clone.lock().await.clone();
+                            let (taken, dial_cancelled) = if let Some(dial_id) = expected_dial_id {
+                                let (mut entry_opt, installed_cid, reserved_cancelled) = {
+                                    let mut pd = pd_clone.lock().await;
+                                    let entry_opt = pd.entries.remove(&dial_id);
+                                    let installed_cid = pd.installed_cids.remove(&dial_id);
+                                    let reserved_cancelled =
+                                        if entry_opt.is_none() && installed_cid.is_none() {
+                                            reserved_clone
+                                                .lock()
+                                                .ok()
+                                                .is_some_and(|mut r| r.remove(&dial_id))
                                         } else {
-                                            0
+                                            false
                                         };
-                                    let cmd_code = if is_connected { 12438 } else { 12437 };
-                                    let host_val: Value = group_host_call
-                                        .parse::<u64>()
-                                        .map(|n| json!(n))
-                                        .unwrap_or_else(|_| json!(group_host_call));
-                                    let partners_val = if group_partners_str.is_empty() {
-                                        "[]".to_string()
-                                    } else {
-                                        group_partners_str.clone()
-                                    };
-                                    let body = json!({
-                                        "calleeId": host_val,
-                                        "callId": call_id,
-                                        "callType": grp_call_type_wire,
-                                        "hostCall": host_val,
-                                        "data": "",
-                                        "partners": partners_val,
-                                        "groupId": clean_gid
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, cmd_code, &body).await;
-                                } else if is_caller && !is_connected {
-                                    let req_405 = json!({
-                                        "toId": partner_id,
-                                        "callId": call_id,
-                                        "callType": leg_call_type
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 405, &req_405).await;
-                                } else if !is_caller && !is_connected {
-                                    let req_402 = json!({
-                                        "callerId": partner_id,
-                                        "callId": call_id,
-                                        "status": 3,
-                                        "codec": "",
-                                        "rtcpAddress": rtcp_ip,
-                                        "rtpAddress": rtp_ip,
-                                        "session_id": sess_id
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 402, &req_402).await;
-                                } else {
-                                    let req_409 = json!({
-                                        "toId": partner_id,
-                                        "callId": call_id
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 409, &req_409).await;
-                                    let req_406 = json!({
-                                        "callId": call_id,
-                                        "partnerId": partner_id,
-                                        "status": 0,
-                                        "data": "{}",
-                                        "duration": duration_sec,
-                                        "role": if is_caller { 1 } else { 0 }
-                                    });
-                                    let _ = dispatch_send_signal(&s_snap, 406, &req_406).await;
-                                }
-                                for (ext_pid, ext_cid, ext_conn) in extra_hangup {
-                                    if ext_conn {
-                                        let r409 = json!({ "toId": ext_pid, "callId": ext_cid });
-                                        let _ = dispatch_send_signal(&s_snap, 409, &r409).await;
-                                    } else {
-                                        let r405 = json!({
-                                            "toId": ext_pid,
-                                            "callId": ext_cid,
-                                            "callType": leg_call_type
-                                        });
-                                        let _ = dispatch_send_signal(&s_snap, 405, &r405).await;
+                                    (entry_opt, installed_cid, reserved_cancelled)
+                                };
+                                let mut had_dial = false;
+                                if let Some(mut entry) = entry_opt.take() {
+                                    had_dial = true;
+                                    let _ = entry.cancel_tx.send(true);
+                                    if let Some(handle) = entry.handle.take() {
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(2),
+                                            handle,
+                                        )
+                                        .await;
                                     }
+                                    let _ = pd_clone.lock().await.installed_cids.remove(&dial_id);
                                 }
-                            });
-                        }
+                                let taken_active = {
+                                    let mut g = active_clone.lock().await;
+                                    if g.as_ref().is_some_and(|st| {
+                                        st.dial_id == Some(dial_id)
+                                            && expected_call_id.is_none_or(|exp| st.call_id == exp)
+                                    }) {
+                                        g.take()
+                                    } else {
+                                        None
+                                    }
+                                };
+                                (
+                                    taken_active,
+                                    had_dial || installed_cid.is_some() || reserved_cancelled,
+                                )
+                            } else {
+                                let mut g = active_clone.lock().await;
+                                let taken_active = match (expected_call_id, g.as_ref()) {
+                                    (Some(exp), Some(st)) if st.call_id == exp => g.take(),
+                                    (Some(_), _) => None,
+                                    (None, Some(_)) => g.take(),
+                                    (None, None) => None,
+                                };
+                                (taken_active, false)
+                            };
+
+                            if let Some(st) = taken {
+                                let duration_sec = if st.is_connected {
+                                    st.started_at.elapsed().as_secs()
+                                } else {
+                                    0
+                                };
+                                let thread_id = st.thread_id.clone();
+                                let ev_tid = if thread_id.is_empty() {
+                                    st.partner_id.clone()
+                                } else {
+                                    thread_id.clone()
+                                };
+                                let call_id = st.call_id;
+                                let call_type =
+                                    CallType::from_flags(st.is_video, st.is_group) as u8;
+                                let ev_tx =
+                                    gui_tx_clone.with_call_meta(Some(call_id), Some(ev_tid));
+                                if !thread_id.is_empty() {
+                                    let is_vid_call = matches!(
+                                        call_type,
+                                        x if x == CallType::DirectVideo as u8 || x == CallType::GroupVideo as u8
+                                    );
+                                    let label = match (st.is_caller, is_vid_call) {
+                                        (true, true) => {
+                                            format!("📹 Cuộc gọi video đi ({duration_sec}s)")
+                                        }
+                                        (true, false) => {
+                                            format!("📞 Cuộc gọi đi ({duration_sec}s)")
+                                        }
+                                        (false, true) => {
+                                            format!("📹 Cuộc gọi video đến ({duration_sec}s)")
+                                        }
+                                        (false, false) => {
+                                            format!("📞 Cuộc gọi đến ({duration_sec}s)")
+                                        }
+                                    };
+                                    let _ = ev_tx.send(GuiEvent::MessageSent {
+                                        client_message_id: String::new(),
+                                        thread_id,
+                                        text: label,
+                                        msg_id: format!("call_{}", crate::login::unix_now()),
+                                    });
+                                }
+                                let _ = ev_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                ctx_clone.request_repaint();
+                                if let Some(tx) = ack {
+                                    let _ = tx.send(true);
+                                }
+                                send_hangup_signals_for_state(s_snap, st).await;
+                            } else if let Some(tx) = ack {
+                                let _ = tx.send(dial_cancelled);
+                            }
+                        });
                     }
 
                     CallEngineCmd::ControlEvent(voip_ctrl) => {
@@ -3778,9 +4970,16 @@ impl CallBridge {
                                     continue;
                                 }
                                 if st.is_caller && !st.is_connected {
+                                    let ev_tid = if st.thread_id.is_empty() {
+                                        st.partner_id.clone()
+                                    } else {
+                                        st.thread_id.clone()
+                                    };
+                                    let ev_tx =
+                                        gui_tx.with_call_meta(Some(st.call_id), Some(ev_tid));
                                     let _ =
-                                        gui_tx.send(GuiEvent::CallStateChanged("ringing".into()));
-                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                        ev_tx.send(GuiEvent::CallStateChanged("ringing".into()));
+                                    let _ = ev_tx.send(GuiEvent::StatusUpdate(
                                         "🔔 Thiết bị của người nhận đang đổ chuông…".into(),
                                     ));
                                     egui_ctx.request_repaint();
@@ -3801,10 +5000,13 @@ impl CallBridge {
                                     "[call] answer evt: ev_call_id={} status={} state={}",
                                     ev_call_id,
                                     status,
-                                    guard.as_ref().map(|st| format!(
-                                        "call_id={} connected={} caller={}",
-                                        st.call_id, st.is_connected, st.is_caller
-                                    )).unwrap_or_else(|| "None".into())
+                                    guard
+                                        .as_ref()
+                                        .map(|st| format!(
+                                            "call_id={} connected={} caller={}",
+                                            st.call_id, st.is_connected, st.is_caller
+                                        ))
+                                        .unwrap_or_else(|| "None".into())
                                 );
                                 if guard.is_none() {
                                     let self_uin = s_snap
@@ -3973,10 +5175,20 @@ impl CallBridge {
                                     //    or rejected/ended on another device (eff_status != 0).
                                     // Dismiss ringing on this desktop client and clean up active call resources.
                                     let is_group = st_check.is_group;
-                                    eprintln!("[call] dismiss: mobile handled call {}, eff_status={}", ev_call_id, eff_status);
+                                    let ev_cid = st_check.call_id;
+                                    let ev_tid = if st_check.thread_id.is_empty() {
+                                        st_check.partner_id.clone()
+                                    } else {
+                                        st_check.thread_id.clone()
+                                    };
+                                    eprintln!(
+                                        "[call] dismiss: mobile handled call {}, eff_status={}",
+                                        ev_call_id, eff_status
+                                    );
                                     let _taken = guard.take();
                                     dismissed_by_peer.insert(ev_call_id);
-                                    let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                    let ev_tx = gui_tx.with_call_meta(Some(ev_cid), Some(ev_tid));
+                                    let _ = ev_tx.send(GuiEvent::CallStateChanged("free".into()));
                                     let msg = if eff_status == 0 {
                                         if is_group {
                                             "Cuộc gọi nhóm đã được trả lời trên thiết bị khác"
@@ -3986,12 +5198,13 @@ impl CallBridge {
                                     } else {
                                         "Cuộc gọi đã kết thúc từ thiết bị khác"
                                     };
-                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(msg.into()));
+                                    let _ = ev_tx.send(GuiEvent::StatusUpdate(msg.into()));
                                     egui_ctx.request_repaint();
                                     continue;
                                 }
 
                                 if eff_status == 0 {
+                                    let mut conn_ev_meta: Option<(i64, String)> = None;
                                     if let Some(st) = guard.as_mut() {
                                         // If an extra leg answered first before primary connected, promote it to primary!
                                         if let Some(idx) = extra_leg_idx {
@@ -4000,6 +5213,14 @@ impl CallBridge {
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
+                                                let audio_gen = st.audio_gen;
+                                                let mic_on = st.mic_enabled;
+                                                let cam_on = st.cam_enabled;
+                                                let ev_tid = if st.thread_id.is_empty() {
+                                                    st.partner_id.clone()
+                                                } else {
+                                                    st.thread_id.clone()
+                                                };
                                                 let leg = &mut st.extra_legs[idx];
                                                 leg.is_connected = true;
                                                 let ans_media = event_media_params(&data);
@@ -4041,10 +5262,20 @@ impl CallBridge {
                                                         leg.udp_rtcp_sock.clone(),
                                                         (idx as u16) + 1,
                                                         is_vid,
-                                                        Some(gui_tx.clone()),
+                                                        Some(gui_tx.with_call_meta(
+                                                            Some(leg.call_id),
+                                                            Some(ev_tid),
+                                                        )),
                                                         Some(egui_ctx.clone()),
+                                                        audio_gen,
                                                     )
-                                                    .ok();
+                                                    .ok()
+                                                    .inspect(|m| {
+                                                        m.set_mic_muted(!mic_on);
+                                                        if !cam_on {
+                                                            m.set_cam_enabled(false);
+                                                        }
+                                                    });
                                                 let l_cid = leg.call_id;
                                                 let l_pid = leg.partner_id.clone();
                                                 let s_cl = s_snap.clone();
@@ -4108,7 +5339,7 @@ impl CallBridge {
                                             &st.udp_rtp_sock,
                                             st.rtp_ip.parse::<std::net::SocketAddr>(),
                                         ) {
-                                            if st.is_group {
+                                            if st.is_native_group {
                                                 let pkt_gp = build_zrtp_group_ping_packet(
                                                     st.from_uid_u32,
                                                     st.relay_token,
@@ -4140,13 +5371,23 @@ impl CallBridge {
                                                 let _ = rsock.try_send_to(&pkt_p, target);
                                             }
                                         }
-                                        let is_group_call = st.is_group;
-                                        if !(is_group_call
+                                        let is_native_group_call = st.is_native_group;
+                                        let ev_tid = if st.thread_id.is_empty() {
+                                            st.partner_id.clone()
+                                        } else {
+                                            st.thread_id.clone()
+                                        };
+                                        conn_ev_meta = Some((st.call_id, ev_tid.clone()));
+                                        if !(is_native_group_call
                                             && st.media.is_some()
                                             && st.relay_token != 0)
                                         {
                                             st.media = None;
-                                            if st.is_group {
+                                            crate::media::set_active_media_call_owner(
+                                                Some(st.call_id),
+                                                st.audio_gen,
+                                            );
+                                            if st.is_native_group {
                                                 crate::media::set_group_srtp_key(
                                                     Some(st.sess_id.clone()),
                                                     true,
@@ -4165,10 +5406,15 @@ impl CallBridge {
                                                 st.udp_rtcp_sock.clone(),
                                                 0,
                                                 st.is_video,
-                                                Some(gui_tx.clone()),
+                                                Some(gui_tx.with_call_meta(
+                                                    Some(st.call_id),
+                                                    Some(ev_tid),
+                                                )),
                                                 Some(egui_ctx.clone()),
+                                                st.audio_gen,
                                             ) {
                                                 Ok(m) => {
+                                                    m.set_mic_muted(!st.mic_enabled);
                                                     if !st.cam_enabled {
                                                         m.set_cam_enabled(false);
                                                     }
@@ -4190,7 +5436,7 @@ impl CallBridge {
                                         let cam_now = st.cam_enabled;
                                         let group_host_now = st.group_host_call.clone();
                                         let self_uid32_now = st.from_uid_u32;
-                                        if is_group_call {
+                                        if is_native_group_call {
                                             tokio::spawn(async move {
                                                 let host_val: Value = group_host_now
                                                     .parse::<u64>()
@@ -4235,9 +5481,15 @@ impl CallBridge {
                                             });
                                         }
                                     }
+                                    let ev_tx = match conn_ev_meta {
+                                        Some((cid, tid)) => {
+                                            gui_tx.with_call_meta(Some(cid), Some(tid))
+                                        }
+                                        None => gui_tx.clone(),
+                                    };
                                     let _ =
-                                        gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
-                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                        ev_tx.send(GuiEvent::CallStateChanged("connected".into()));
+                                    let _ = ev_tx.send(GuiEvent::StatusUpdate(
                                         "🟢 Người nhận đã bắt máy — Đang trong cuộc gọi".into(),
                                     ));
                                 } else if status == 5
@@ -4291,12 +5543,24 @@ impl CallBridge {
                                         5 => "Kết nối thoại bị gián đoạn hoặc người nhận từ chối",
                                         _ => "Người nhận không trả lời cuộc gọi",
                                     };
-                                    let _ = gui_tx.send(GuiEvent::CallRejected {
+                                    let (rej_cid, rej_tid) = match taken.as_ref() {
+                                        Some(st) => {
+                                            let tid = if st.thread_id.is_empty() {
+                                                st.partner_id.clone()
+                                            } else {
+                                                st.thread_id.clone()
+                                            };
+                                            (Some(st.call_id), Some(tid))
+                                        }
+                                        None => (None, None),
+                                    };
+                                    let ev_tx = gui_tx.with_call_meta(rej_cid, rej_tid);
+                                    let _ = ev_tx.send(GuiEvent::CallRejected {
                                         code: status,
                                         reason: reason.into(),
                                     });
                                     if let Some(st) = taken {
-                                        let _ = gui_tx.send(GuiEvent::MessageSent {
+                                        let _ = ev_tx.send(GuiEvent::MessageSent {
                                             client_message_id: String::new(),
                                             thread_id: st.thread_id.clone(),
                                             text: if st.is_video {
@@ -4355,9 +5619,16 @@ impl CallBridge {
                                 if call_state == 3 && st.is_caller && !st.is_connected {
                                     st.is_connected = true;
                                     st.started_at = std::time::Instant::now();
+                                    let ev_tid = if st.thread_id.is_empty() {
+                                        st.partner_id.clone()
+                                    } else {
+                                        st.thread_id.clone()
+                                    };
+                                    let ev_tx =
+                                        gui_tx.with_call_meta(Some(st.call_id), Some(ev_tid));
                                     let _ =
-                                        gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
-                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(
+                                        ev_tx.send(GuiEvent::CallStateChanged("connected".into()));
+                                    let _ = ev_tx.send(GuiEvent::StatusUpdate(format!(
                                         "🟢 Đang trong cuộc gọi nhóm {}",
                                         st.partner_name
                                     )));
@@ -4419,16 +5690,33 @@ impl CallBridge {
                                                 {
                                                     st.partner_uid_u32 = next_uid;
                                                 }
-                                                let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(
-                                                    "🟢 Thành viên #{leaver_uid} đã rời — Cuộc gọi nhóm vẫn tiếp tục"
-                                                )));
+                                                let ev_tid = if st.thread_id.is_empty() {
+                                                    st.partner_id.clone()
+                                                } else {
+                                                    st.thread_id.clone()
+                                                };
+                                                let _ = gui_tx
+                                                    .with_call_meta(
+                                                        Some(st.call_id),
+                                                        Some(ev_tid),
+                                                    )
+                                                    .send(GuiEvent::StatusUpdate(format!(
+                                                        "🟢 Thành viên #{leaver_uid} đã rời — Cuộc gọi nhóm vẫn tiếp tục"
+                                                    )));
                                                 egui_ctx.request_repaint();
                                                 continue;
                                             }
                                         }
                                     }
                                 }
+                                let mut end_meta: (Option<i64>, Option<String>) = (None, None);
                                 if let Some(st) = guard.take() {
+                                    let tid = if st.thread_id.is_empty() {
+                                        st.partner_id.clone()
+                                    } else {
+                                        st.thread_id.clone()
+                                    };
+                                    end_meta = (Some(st.call_id), Some(tid.clone()));
                                     let duration_sec = if st.is_connected {
                                         st.started_at.elapsed().as_secs()
                                     } else {
@@ -4450,15 +5738,18 @@ impl CallBridge {
                                         (false, false, true) => "📹 Cuộc gọi video nhỡ".to_string(),
                                         (false, false, false) => "📞 Cuộc gọi nhỡ".to_string(),
                                     };
-                                    let _ = gui_tx.send(GuiEvent::MessageSent {
-                                        client_message_id: String::new(),
-                                        thread_id: st.thread_id.clone(),
-                                        text: label,
-                                        msg_id: format!("call_{}", crate::login::unix_now()),
-                                    });
+                                    let _ = gui_tx
+                                        .with_call_meta(Some(st.call_id), Some(tid))
+                                        .send(GuiEvent::MessageSent {
+                                            client_message_id: String::new(),
+                                            thread_id: st.thread_id.clone(),
+                                            text: label,
+                                            msg_id: format!("call_{}", crate::login::unix_now()),
+                                        });
                                 }
-                                let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
-                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                let ev_tx = gui_tx.with_call_meta(end_meta.0, end_meta.1);
+                                let _ = ev_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                let _ = ev_tx.send(GuiEvent::StatusUpdate(
                                     "Cuộc gọi đã kết thúc từ phía đối phương".into(),
                                 ));
                                 egui_ctx.request_repaint();
@@ -4646,19 +5937,26 @@ impl CallBridge {
                                     .next()
                                     .map(|(r, _)| r)
                                     .unwrap_or_default();
+                                let mut became_pending = false;
                                 {
                                     let mut g = active_call.lock().await;
                                     if g.is_none() {
+                                        became_pending = true;
                                         *g = Some(PureRustCallState {
                                             call_id,
+                                            dial_id: None,
+                                            audio_gen: next_call_audio_gen(),
                                             thread_id: effective_thread_id.clone(),
                                             partner_id: caller_id.clone(),
                                             partner_name: caller_name.clone(),
                                             is_video,
+                                            mic_enabled: true,
                                             cam_enabled: is_video,
                                             is_group,
+                                            is_native_group: is_group,
                                             is_caller: false,
                                             is_connected: false,
+                                            answer_in_progress: false,
                                             started_at: std::time::Instant::now(),
                                             sess_id: sess_id_raw.clone(),
                                             rtp_ip: init_rtp.clone(),
@@ -4687,33 +5985,45 @@ impl CallBridge {
                                             ringing_sent: false,
                                         });
                                     } else if let Some(st) = g.as_mut() {
-                                        // Invite lặp lại (re-invite): cập nhật payload mới nhất.
                                         if st.call_id == call_id {
                                             st.invite_payload = relay_source.clone();
                                         }
                                     }
                                 }
 
-                                // Show incoming call window in GUI immediately (before 280ms UDP probe)
-                                if !is_upgrade {
-                                    let _ = gui_tx_clone.send(GuiEvent::IncomingCall {
-                                        call_id,
-                                        caller_id: effective_thread_id.clone(),
-                                        caller_name: caller_name.clone(),
-                                        is_video,
-                                        is_group,
-                                    });
+                                if !is_upgrade && became_pending {
+                                    let _ = gui_tx_clone
+                                        .with_call_meta(
+                                            Some(call_id),
+                                            Some(effective_thread_id.clone()),
+                                        )
+                                        .send(GuiEvent::IncomingCall {
+                                            call_id,
+                                            caller_id: effective_thread_id.clone(),
+                                            caller_name: caller_name.clone(),
+                                            is_video,
+                                            is_group,
+                                        });
                                     ctx_clone.request_repaint();
                                 }
 
-                                // Tự dismiss chuông sau 60s nếu không ai bấm gì và không
-                                // có event nào (tránh treo vĩnh viễn khi miss event).
-                                {
+                                if became_pending {
                                     let active_timeout = active_call.clone();
                                     let gui_tx_timeout = gui_tx.clone();
                                     let ctx_timeout = egui_ctx.clone();
+                                    let mut shut_timeout = shutdown_tx_worker.subscribe();
                                     tokio::spawn(async move {
-                                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                        if *shut_timeout.borrow() {
+                                            return;
+                                        }
+                                        tokio::select! {
+                                            _ = shut_timeout.changed() => {
+                                                if *shut_timeout.borrow() {
+                                                    return;
+                                                }
+                                            }
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                                        }
                                         let mut g = active_timeout.lock().await;
                                         if let Some(st) = g.as_ref() {
                                             if st.call_id == call_id
@@ -4721,15 +6031,22 @@ impl CallBridge {
                                                 && !st.is_caller
                                                 && !st.ringing_sent
                                             {
+                                                let ev_cid = st.call_id;
+                                                let ev_tid = if st.thread_id.is_empty() {
+                                                    st.partner_id.clone()
+                                                } else {
+                                                    st.thread_id.clone()
+                                                };
                                                 *g = None;
-                                                let _ = gui_tx_timeout.send(
-                                                    GuiEvent::CallStateChanged("free".into()),
-                                                );
-                                                let _ = gui_tx_timeout.send(
-                                                    GuiEvent::StatusUpdate(
-                                                        "Cuộc gọi đến đã kết thúc (hết chuông)".into(),
-                                                    ),
-                                                );
+                                                drop(g);
+                                                let ev_tx = gui_tx_timeout
+                                                    .with_call_meta(Some(ev_cid), Some(ev_tid));
+                                                let _ = ev_tx.send(GuiEvent::CallStateChanged(
+                                                    "free".into(),
+                                                ));
+                                                let _ = ev_tx.send(GuiEvent::StatusUpdate(
+                                                    "Cuộc gọi đến đã kết thúc (hết chuông)".into(),
+                                                ));
                                                 ctx_timeout.request_repaint();
                                             }
                                         }
@@ -4741,9 +6058,232 @@ impl CallBridge {
                     }
                 }
             }
+            let drained = {
+                let mut pd = pending_dials.lock().await;
+                pd.shutdown = true;
+                pd.entries.drain().map(|(_, v)| v).collect::<Vec<_>>()
+            };
+            let mut dial_handles = Vec::new();
+            for mut entry in drained {
+                let _ = entry.cancel_tx.send(true);
+                if let Some(h) = entry.handle.take() {
+                    dial_handles.push(h);
+                }
+            }
+            if !dial_handles.is_empty() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    futures_util::future::join_all(dial_handles),
+                )
+                .await;
+            }
+            let taken = active_call.lock().await.take();
+            if let Some(st) = taken {
+                let s_snap = session.lock().await.clone();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    send_hangup_signals_for_state(s_snap, st),
+                )
+                .await;
+            }
         });
 
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            active_call: active_call_handle,
+            shutdown_tx,
+            next_dial_id,
+            reserved_dials,
+        }
+    }
+
+    /// Spawn a headless `CallBridge` decoupled from GUI types, forwarding call events on a bounded `event_tx`.
+    pub fn spawn_headless(session: Arc<Mutex<Session>>, event_tx: mpsc::Sender<CallEvent>) -> Self {
+        let (ctrl_tx, ctrl_rx) =
+            std::sync::mpsc::channel::<(GuiEvent, Option<i64>, Option<String>)>();
+        let frames_map = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let frame_notify = Arc::new(tokio::sync::Notify::new());
+        let bridge = Self::spawn(
+            session,
+            crate::gui::GuiTx::headless_with_meta_and_frames(
+                ctrl_tx,
+                Arc::clone(&frames_map),
+                Arc::clone(&frame_notify),
+            ),
+            eframe::egui::Context::default(),
+        );
+        let shut_bridge = bridge.shutdown_tx.subscribe();
+        let event_tx_ctrl = event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("mcp-call-event-bridge".into())
+            .spawn(move || loop {
+                let (ev, meta_cid, meta_tid) =
+                    match ctrl_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(item) => item,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if *shut_bridge.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                let mapped = match ev {
+                    GuiEvent::IncomingCall {
+                        call_id,
+                        caller_id,
+                        caller_name,
+                        is_video,
+                        is_group,
+                    } => Some(CallEvent::IncomingCall {
+                        call_id,
+                        caller_id,
+                        caller_name,
+                        is_video,
+                        is_group,
+                    }),
+                    GuiEvent::CallStateChanged(state) => Some(CallEvent::StateChanged {
+                        state,
+                        call_id: meta_cid,
+                        thread_id: meta_tid,
+                    }),
+                    GuiEvent::CallRejected { code, reason } => Some(CallEvent::Rejected {
+                        code,
+                        reason,
+                        call_id: meta_cid,
+                        thread_id: meta_tid,
+                    }),
+                    GuiEvent::StatusUpdate(message) => Some(CallEvent::StatusUpdate {
+                        message,
+                        call_id: meta_cid,
+                        thread_id: meta_tid,
+                    }),
+                    _ => None,
+                };
+                if let Some(call_ev) = mapped {
+                    if event_tx_ctrl.blocking_send(call_ev).is_err() {
+                        break;
+                    }
+                }
+            });
+
+        let mut shut_frames = bridge.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                if *shut_frames.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shut_frames.changed() => {
+                        if *shut_frames.borrow() {
+                            break;
+                        }
+                    }
+                    _ = frame_notify.notified() => {
+                        let batch = if let Ok(mut guard) = frames_map.lock() {
+                            std::mem::take(&mut *guard)
+                        } else {
+                            continue;
+                        };
+                        for (key, slot) in batch {
+                            if let Some(clear_cid) = slot.pending_clear {
+                                let ev = CallEvent::VideoFrameCleared {
+                                    call_id: clear_cid,
+                                    key: key.clone(),
+                                };
+                                tokio::select! {
+                                    _ = shut_frames.changed() => {
+                                        if *shut_frames.borrow() {
+                                            return;
+                                        }
+                                    }
+                                    res = event_tx.send(ev) => {
+                                        if res.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((frame_cid, image)) = slot.latest_frame {
+                                let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+                                for px in &image.pixels {
+                                    rgba.extend_from_slice(&px.to_array());
+                                }
+                                let ev = CallEvent::VideoFrame {
+                                    call_id: frame_cid,
+                                    key,
+                                    width: image.size[0],
+                                    height: image.size[1],
+                                    rgba,
+                                };
+                                match event_tx.try_send(ev) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        bridge
+    }
+
+    /// Gracefully stop the call engine command loop and headless adapter tasks.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.cmd_tx.send(CallEngineCmd::Shutdown);
+    }
+
+    /// Return a point-in-time snapshot of the current active call, if any.
+    pub async fn snapshot(&self) -> Option<CallSnapshot> {
+        let guard = self.active_call.lock().await;
+        guard.as_ref().map(|st| {
+            let mut leg_call_ids = Vec::with_capacity(1 + st.extra_legs.len());
+            leg_call_ids.push(st.call_id);
+            for leg in &st.extra_legs {
+                if !leg_call_ids.contains(&leg.call_id) {
+                    leg_call_ids.push(leg.call_id);
+                }
+            }
+            CallSnapshot {
+                call_id: st.call_id,
+                thread_id: st.thread_id.clone(),
+                partner_id: st.partner_id.clone(),
+                partner_name: st.partner_name.clone(),
+                is_video: st.is_video,
+                is_group: st.is_group,
+                is_caller: st.is_caller,
+                is_connected: st.is_connected,
+                duration_sec: if st.is_connected {
+                    st.started_at.elapsed().as_secs()
+                } else {
+                    0
+                },
+                group_active_uids: st.group_active_uids.clone(),
+                leg_call_ids,
+            }
+        })
+    }
+
+    /// Pre-allocate a cancellable outbound `dial_id` before queueing `MakeCall`.
+    pub fn reserve_dial_id(&self) -> u64 {
+        let mut id = self.next_dial_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            id = self.next_dial_id.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut reserved) = self.reserved_dials.lock() {
+            reserved.insert(id);
+        }
+        id
+    }
+
+    /// Release an unused reserved `dial_id` before any `MakeCall` command was sent.
+    pub fn release_reserved_dial_id(&self, dial_id: u64) {
+        if let Ok(mut reserved) = self.reserved_dials.lock() {
+            reserved.remove(&dial_id);
+        }
     }
 
     /// Initiate an outgoing voice or video call (1-on-1 or Group) 100% in pure Rust.
@@ -4755,28 +6295,187 @@ impl CallBridge {
         is_video: bool,
         is_group: bool,
     ) {
-        let _ = self.cmd_tx.send(CallEngineCmd::MakeCall {
-            partner_id: partner_id.to_string(),
-            partner_name: partner_name.to_string(),
+        let dial_id = self.reserve_dial_id();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::MakeCall {
+                dial_id,
+                partner_id: partner_id.to_string(),
+                partner_name: partner_name.to_string(),
+                is_video,
+                is_group,
+                ack: None,
+            })
+            .is_err()
+        {
+            self.release_reserved_dial_id(dial_id);
+        }
+    }
+
+    /// Initiate an outgoing call using a caller-reserved `dial_id` and wait for acknowledgement.
+    ///
+    /// # Errors
+    /// Returns [`MakeCallAckError::Rejected`] if the target/engine rejected the call or channel
+    /// closed, or [`MakeCallAckError::TimedOut`] if the acknowledgement timed out (reservation stays active).
+    pub async fn make_call_with_reserved_id(
+        &self,
+        dial_id: u64,
+        partner_id: &str,
+        partner_name: &str,
+        _partner_avatar: Option<&str>,
+        is_video: bool,
+        is_group: bool,
+    ) -> Result<u64, MakeCallAckError> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::MakeCall {
+                dial_id,
+                partner_id: partner_id.to_string(),
+                partner_name: partner_name.to_string(),
+                is_video,
+                is_group,
+                ack: Some(tx),
+            })
+            .is_err()
+        {
+            self.release_reserved_dial_id(dial_id);
+            return Err(MakeCallAckError::Rejected("Call engine đã tắt".into()));
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+            Ok(Ok(Ok(id))) => Ok(id),
+            Ok(Ok(Err(e))) => Err(MakeCallAckError::Rejected(e)),
+            Ok(Err(_)) => Err(MakeCallAckError::Rejected(
+                "Call engine đã ngắt trước khi xác nhận cuộc gọi".into(),
+            )),
+            Err(_) => Err(MakeCallAckError::TimedOut(
+                "Quá thời gian chờ xác nhận khởi tạo cuộc gọi".into(),
+            )),
+        }
+    }
+
+    /// Initiate an outgoing call and wait until the call engine accepts and assigns a `dial_id`.
+    ///
+    /// # Errors
+    /// Returns an error if the target is disallowed, the engine shut down, or timed out.
+    pub async fn make_call_with_ack(
+        &self,
+        partner_id: &str,
+        partner_name: &str,
+        partner_avatar: Option<&str>,
+        is_video: bool,
+        is_group: bool,
+    ) -> Result<u64, String> {
+        let dial_id = self.reserve_dial_id();
+        self.make_call_with_reserved_id(
+            dial_id,
+            partner_id,
+            partner_name,
+            partner_avatar,
             is_video,
             is_group,
-        });
+        )
+        .await
+        .map_err(|e| e.message().to_string())
     }
 
     /// Accept (`true`) or decline (`false`) an incoming VoIP call.
     pub fn answer_call(&self, accept: bool, cam_start_off: bool) {
         let _ = self.cmd_tx.send(CallEngineCmd::AnswerCall {
+            expected_call_id: None,
             accept,
             cam_start_off,
+            ack: None,
         });
+    }
+
+    /// Accept (`true`) or decline (`false`) a specific incoming VoIP call matching `call_id`.
+    pub fn answer_call_for(&self, call_id: i64, accept: bool, cam_start_off: bool) {
+        let _ = self.cmd_tx.send(CallEngineCmd::AnswerCall {
+            expected_call_id: Some(call_id),
+            accept,
+            cam_start_off,
+            ack: None,
+        });
+    }
+
+    /// Accept (`true`) or decline (`false`) incoming call `call_id`, waiting up to the local ack deadline.
+    /// Returns [`AnswerCallOutcome::Pending`] if signaling is still running remotely when the wait expires.
+    ///
+    /// # Errors
+    /// Returns an error if `call_id` changed, remote signaling failed, or the engine stopped.
+    pub async fn answer_call_for_ack(
+        &self,
+        call_id: i64,
+        accept: bool,
+        cam_start_off: bool,
+    ) -> Result<AnswerCallOutcome, String> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::AnswerCall {
+                expected_call_id: Some(call_id),
+                accept,
+                cam_start_off,
+                ack: Some(tx),
+            })
+            .is_err()
+        {
+            return Err("Call engine đã tắt".into());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+            Ok(Ok(Ok(()))) => Ok(AnswerCallOutcome::Completed),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("Call engine đã ngắt trước khi xác nhận trả lời".into()),
+            Err(_) => Ok(AnswerCallOutcome::Pending(if accept {
+                "Yêu cầu nhận cuộc gọi đang chờ máy chủ Zalo xác nhận; hãy kiểm tra lại zalo_call_status để đối chiếu."
+                    .into()
+            } else {
+                "Yêu cầu từ chối cuộc gọi đang chờ máy chủ Zalo xác nhận; hãy kiểm tra lại zalo_call_status để đối chiếu."
+                    .into()
+            })),
+        }
     }
 
     /// Update microphone/camera state (`12006` `/api/voicecall/conf`) during an active call.
     pub fn set_media_state(&self, is_on_mic: bool, is_on_cam: bool) {
         let _ = self.cmd_tx.send(CallEngineCmd::SetMediaState {
-            is_on_mic,
-            is_on_cam,
+            expected_call_id: None,
+            is_on_mic: Some(is_on_mic),
+            is_on_cam: Some(is_on_cam),
+            ack: None,
         });
+    }
+
+    /// Update requested microphone/camera fields atomically inside the call engine if
+    /// `expected_call_id` (if set) matches the active call, returning `Some((eff_mic, eff_cam))`.
+    ///
+    /// # Errors
+    /// Returns an error if the call engine stopped or timed out before responding.
+    pub async fn set_media_state_for_ack(
+        &self,
+        expected_call_id: Option<i64>,
+        is_on_mic: Option<bool>,
+        is_on_cam: Option<bool>,
+    ) -> Result<Option<(bool, bool)>, String> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::SetMediaState {
+                expected_call_id,
+                is_on_mic,
+                is_on_cam,
+                ack: Some(tx),
+            })
+            .is_err()
+        {
+            return Err("Call engine đã tắt".into());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+            Ok(Ok(state_opt)) => Ok(state_opt),
+            Ok(Err(_)) => Err("Call engine đã ngắt trước khi cập nhật media".into()),
+            Err(_) => Err("Quá thời gian chờ xác nhận cập nhật media".into()),
+        }
     }
 
     /// Invite additional group members (`12435` `/api/voicecall/group/adduser`) into an active group call.
@@ -4793,6 +6492,143 @@ impl CallBridge {
 
     /// Hang up or cancel the current active call in pure Rust (`405` cancel or `409` endcall).
     pub fn end_call(&self) {
-        let _ = self.cmd_tx.send(CallEngineCmd::EndCall);
+        let _ = self.cmd_tx.send(CallEngineCmd::EndCall {
+            expected_call_id: None,
+            expected_dial_id: None,
+            ack: None,
+        });
+    }
+
+    /// Hang up or cancel the current active call only if it matches `call_id`.
+    pub fn end_call_for(&self, call_id: i64) {
+        let _ = self.cmd_tx.send(CallEngineCmd::EndCall {
+            expected_call_id: Some(call_id),
+            expected_dial_id: None,
+            ack: None,
+        });
+    }
+
+    /// Hang up or cancel `call_id` and wait for confirmation that that exact call was torn down.
+    ///
+    /// # Errors
+    /// Returns an error if the call engine stopped or timed out before responding.
+    pub async fn end_call_for_ack(&self, call_id: i64) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::EndCall {
+                expected_call_id: Some(call_id),
+                expected_dial_id: None,
+                ack: Some(tx),
+            })
+            .is_err()
+        {
+            return Err("Call engine đã tắt".into());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+            Ok(Ok(ended)) => Ok(ended),
+            Ok(Err(_)) => Err("Call engine đã ngắt trước khi xác nhận kết thúc".into()),
+            Err(_) => Err("Quá thời gian chờ xác nhận kết thúc cuộc gọi".into()),
+        }
+    }
+
+    /// Cancel an in-flight outbound dial identified by `dial_id` (and hang up if already placed).
+    ///
+    /// # Errors
+    /// Returns an error if the call engine stopped or timed out before responding.
+    pub async fn cancel_dial_ack(&self, dial_id: u64) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::EndCall {
+                expected_call_id: None,
+                expected_dial_id: Some(dial_id),
+                ack: Some(tx),
+            })
+            .is_err()
+        {
+            return Err("Call engine đã tắt".into());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+            Ok(Ok(cancelled)) => Ok(cancelled),
+            Ok(Err(_)) => Err("Call engine đã ngắt trước khi xác nhận hủy quay số".into()),
+            Err(_) => Err("Quá thời gian chờ xác nhận hủy quay số".into()),
+        }
+    }
+
+    /// Reset call engine state (pending dials, active call, and local media buffers) on session change
+    /// without locking `session` or transmitting network signaling under a replaced account.
+    pub async fn reset_for_session_change(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(CallEngineCmd::ResetForSessionChange { ack: tx })
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
+            return;
+        }
+        let mut g = self.active_call.lock().await;
+        *g = None;
+        if let Ok(mut reserved) = self.reserved_dials.lock() {
+            reserved.clear();
+        }
+        crate::media::reset_call_audio_buffers();
+        crate::media::set_virtual_video_source(None);
+        crate::media::clear_failed_rx_exports();
+    }
+
+    /// Seed an active call state in tests without dialing over the network.
+    #[doc(hidden)]
+    pub async fn seed_active_call_for_test(&self, params: SeedActiveCallParams<'_>) {
+        let audio_gen = next_call_audio_gen();
+        crate::media::set_active_media_call_owner(Some(params.call_id), audio_gen);
+        let mut g = self.active_call.lock().await;
+        *g = Some(PureRustCallState {
+            call_id: params.call_id,
+            dial_id: None,
+            audio_gen,
+            thread_id: params.partner_id.to_string(),
+            partner_id: params.partner_id.to_string(),
+            partner_name: params.partner_id.to_string(),
+            is_video: params.is_video,
+            mic_enabled: params.mic_enabled,
+            cam_enabled: params.cam_enabled,
+            is_group: params.is_group,
+            is_native_group: params.is_group,
+            is_caller: params.is_caller,
+            is_connected: false,
+            answer_in_progress: false,
+            started_at: std::time::Instant::now(),
+            sess_id: String::new(),
+            rtp_ip: String::new(),
+            rtcp_ip: String::new(),
+            extend_data: String::new(),
+            from_uid_u32: 0,
+            partner_uid_u32: 0,
+            relay_token: 0,
+            group_id_u32: 0,
+            group_host_call: String::new(),
+            group_partners_str: String::new(),
+            group_pending_uids: Vec::new(),
+            group_active_uids: Vec::new(),
+            server_tokens: BTreeMap::new(),
+            udp_rtp_sock: None,
+            udp_rtcp_sock: None,
+            keepalive_abort: None,
+            audio: None,
+            media: None,
+            extra_legs: Vec::new(),
+            invite_payload: Value::Null,
+            ringing_sent: false,
+        });
+    }
+
+    /// Clear any seeded call state and active live media buffers after a test.
+    #[doc(hidden)]
+    pub async fn clear_active_call_for_test(&self) {
+        let mut g = self.active_call.lock().await;
+        *g = None;
+        crate::media::reset_call_audio_buffers();
     }
 }

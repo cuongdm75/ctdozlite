@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use eframe::egui::{Color32, ColorImage};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -19,8 +21,12 @@ use zalo_rust::api_mcp::{
     validate_autoreply_rule, validate_download_url_static, AutoReplyRule, McpConfig, McpEventBus,
     McpRuntime,
 };
+use zalo_rust::app_lock::{AppLockConfig, PasscodeMode};
+use zalo_rust::call::{CallEvent, CallSnapshot, SeedActiveCallParams};
 use zalo_rust::chat::{PollState, Thread};
 use zalo_rust::endpoints::is_zalo_trusted_host;
+use zalo_rust::gui::{GuiEvent, GuiTx, HeadlessFrameMap};
+use zalo_rust::media;
 use zalo_rust::scheduler;
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{
@@ -28,6 +34,7 @@ use zalo_rust::store::{
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+static AUDIO_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TempWorkspace {
     dir: PathBuf,
@@ -342,8 +349,8 @@ async fn mcp_batch_drops_notifications_and_lists_all_tools() {
     let tools_arr = batch_arr[0]["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools_arr.len(),
-        32,
-        "INV: expected 32-tool Branch 1 MCP catalog, got {}",
+        41,
+        "INV: expected 41-tool Branch 2 MCP catalog, got {}",
         tools_arr.len()
     );
     assert!(
@@ -351,10 +358,14 @@ async fn mcp_batch_drops_notifications_and_lists_all_tools() {
         "zalo_privacy must be present in tools/list"
     );
     assert!(
-        !tools_arr
+        tools_arr.iter().any(|t| t["name"] == "zalo_call_start"),
+        "zalo_call_start must be present in tools/list"
+    );
+    assert!(
+        tools_arr
             .iter()
-            .any(|t| t["name"].as_str().unwrap_or("").starts_with("zalo_call_")),
-        "zalo_call_* tools must not be exposed on Branch 1"
+            .any(|t| t["name"] == "zalo_call_capture_frame"),
+        "zalo_call_capture_frame must be present in tools/list"
     );
     rt.shutdown();
 }
@@ -379,8 +390,8 @@ async fn mcp_resources_list_templates_read_and_subscribe_work() {
     .await
     .unwrap();
     let resources = res_list["result"]["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 5);
-    assert!(!resources.iter().any(|r| r["uri"] == "zalo://calls/active"));
+    assert_eq!(resources.len(), 6);
+    assert!(resources.iter().any(|r| r["uri"] == "zalo://calls/active"));
 
     let tpl_list = handle_mcp_message(
         &rt,
@@ -652,6 +663,37 @@ async fn read_only_blocks_send_and_sync_tools() {
     .await;
     assert!(dl_res.is_error);
     assert!(dl_res.json_payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("--mcp-read-only"));
+
+    let call_res = execute_tool(&rt, "zalo_call_start", &json!({ "partner_id": "u1" })).await;
+    assert!(call_res.is_error);
+    assert!(call_res.json_payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("--mcp-read-only"));
+
+    let save_frame_res = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote", "save_to_disk": true }),
+    )
+    .await;
+    assert!(save_frame_res.is_error);
+    assert!(save_frame_res.json_payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("--mcp-read-only"));
+
+    let mem_frame_res = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote", "save_to_disk": false }),
+    )
+    .await;
+    assert!(mem_frame_res.is_error);
+    assert!(!mem_frame_res.json_payload["error"]
         .as_str()
         .unwrap()
         .contains("--mcp-read-only"));
@@ -2124,6 +2166,23 @@ fn request_is_mutating_respects_handler_defaults_and_option_flags_when_checked()
     assert!(call(
         "zalo_download_file",
         json!({ "url": "https://media.zalo.me/x.png" })
+    ));
+
+    assert!(!call("zalo_call_status", json!({})));
+    assert!(!call("zalo_call_list_devices", json!({})));
+    assert!(!call(
+        "zalo_call_record_audio",
+        json!({ "action": "status" })
+    ));
+    assert!(call("zalo_call_record_audio", json!({ "action": "start" })));
+    assert!(!call("zalo_call_capture_frame", json!({})));
+    assert!(!call(
+        "zalo_call_capture_frame",
+        json!({ "save_to_disk": false })
+    ));
+    assert!(call(
+        "zalo_call_capture_frame",
+        json!({ "save_to_disk": true })
     ));
 }
 
@@ -4003,4 +4062,1250 @@ async fn stdio_channels_eof_drain_returns_invalid_request_for_non_object_batch_e
     assert_eq!(arr[1]["id"], 99);
     assert_eq!(arr[1]["error"]["code"], -32000);
     rt.shutdown();
+}
+
+#[tokio::test]
+async fn call_events_update_status_and_capture_png_frame() {
+    let ws = TempWorkspace::new("call-png");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 4242,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: true,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(4242),
+        key: "call_remote_video".into(),
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ],
+    });
+
+    let status = execute_tool(&rt, "zalo_call_status", &json!({})).await;
+    assert!(!status.is_error);
+    assert_eq!(status.json_payload["call_state"]["state"], "incoming");
+    assert_eq!(status.json_payload["call_state"]["call_id"], 4242);
+
+    let frame_res = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote", "save_to_disk": true, "file_name": "frame.png" }),
+    )
+    .await;
+    assert!(
+        !frame_res.is_error,
+        "capture frame err: {}",
+        frame_res.json_payload
+    );
+    assert_eq!(frame_res.content.len(), 2);
+    assert_eq!(frame_res.content[1]["type"], "image");
+    assert_eq!(frame_res.content[1]["mimeType"], "image/png");
+    let png_bytes = B64
+        .decode(frame_res.content[1]["data"].as_str().unwrap())
+        .unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(std::path::Path::new(frame_res.json_payload["saved_path"].as_str().unwrap()).is_file());
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn call_send_audio_and_clear_with_active_owner() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("call-send-aud");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 4242,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: false,
+        is_group: false,
+    });
+    media::set_active_media_call_id(Some(4242));
+
+    let wav_bytes = media::encode_pcm_16k_to_wav(&[0.25f32; 320]);
+    let send_audio = execute_tool(
+        &rt,
+        "zalo_call_send_audio",
+        &json!({
+            "action": "play",
+            "audio_base64": B64.encode(&wav_bytes),
+        }),
+    )
+    .await;
+    assert!(
+        !send_audio.is_error,
+        "send audio err: {}",
+        send_audio.json_payload
+    );
+    assert_eq!(send_audio.json_payload["enqueued_ms"], 20);
+    assert_eq!(send_audio.json_payload["tx_queue_ms"], 20);
+
+    let clear_audio =
+        execute_tool(&rt, "zalo_call_send_audio", &json!({ "action": "clear" })).await;
+    assert!(!clear_audio.is_error);
+    assert_eq!(clear_audio.json_payload["tx_queue_ms"], 0);
+
+    media::reset_call_audio_buffers();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn call_record_audio_start_and_stop_writes_wav() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("call-rec-aud");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 4242,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: false,
+        is_group: false,
+    });
+    media::set_active_media_call_id(Some(4242));
+
+    let rec_start =
+        execute_tool(&rt, "zalo_call_record_audio", &json!({ "action": "start" })).await;
+    assert!(!rec_start.is_error);
+    let rec_stop = execute_tool(
+        &rt,
+        "zalo_call_record_audio",
+        &json!({ "action": "stop", "file_name": "rx_cap.wav", "include_base64": true }),
+    )
+    .await;
+    assert!(
+        !rec_stop.is_error,
+        "rec stop err: {}",
+        rec_stop.json_payload
+    );
+    let saved_wav = PathBuf::from(
+        rec_stop.json_payload["file"]["path"]
+            .as_str()
+            .or_else(|| rec_stop.json_payload["file"]["saved_path"].as_str())
+            .expect("recorded WAV path in payload"),
+    );
+    assert!(saved_wav.is_file());
+    assert!(std::fs::read(&saved_wav).unwrap().starts_with(b"RIFF"));
+    let wav_b64 = rec_stop.json_payload["audio_base64"].as_str().unwrap();
+    assert!(B64.decode(wav_b64).unwrap().starts_with(b"RIFF"));
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn capture_frame_rejects_mismatched_call_id() {
+    let ws = TempWorkspace::new("call-mismatch");
+    let mut allowed = HashSet::new();
+    allowed.insert("u1".into());
+    let rt = make_test_runtime(
+        McpConfig {
+            allowed_threads: Some(allowed),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 1001,
+        caller_id: "u1".into(),
+        caller_name: "Allowed".into(),
+        is_video: true,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(999),
+        key: "call_remote_video".into(),
+        width: 1,
+        height: 1,
+        rgba: vec![255, 255, 255, 255],
+    });
+    let stale_err = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote" }),
+    )
+    .await;
+    assert!(stale_err.is_error);
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn status_and_answer_redact_excluded_call() {
+    let ws = TempWorkspace::new("call-redact");
+    let mut allowed = HashSet::new();
+    allowed.insert("u1".into());
+    let rt = make_test_runtime(
+        McpConfig {
+            allowed_threads: Some(allowed),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 2002,
+        caller_id: "u_blocked".into(),
+        caller_name: "Secret".into(),
+        is_video: true,
+        is_group: false,
+    });
+    let st = execute_tool(&rt, "zalo_status", &json!({})).await;
+    assert_eq!(st.json_payload["call_state"]["state"], "free");
+    assert!(st.json_payload["call_state"]["call_id"].is_null());
+    let ans = execute_tool(&rt, "zalo_call_answer", &json!({ "accept": true })).await;
+    assert!(ans.is_error);
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn runtime_ingest_video_frame_cleared_removes_only_matching_call_frame() {
+    let ws = TempWorkspace::new("frame-cleared");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 10,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: true,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(10),
+        key: "call_remote_video".into(),
+        width: 1,
+        height: 1,
+        rgba: vec![255, 0, 0, 255],
+    });
+
+    rt.ingest_call_event(CallEvent::VideoFrameCleared {
+        call_id: Some(99),
+        key: "call_remote_video".into(),
+    });
+    let kept = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote" }),
+    )
+    .await;
+    assert!(!kept.is_error);
+
+    rt.ingest_call_event(CallEvent::VideoFrameCleared {
+        call_id: Some(10),
+        key: "call_remote_video".into(),
+    });
+    let cleared = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote" }),
+    )
+    .await;
+    assert!(cleared.is_error);
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn runtime_ingest_call_event_with_none_id_does_not_inherit_active_call() {
+    let ws = TempWorkspace::new("none-owner");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 10,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: false,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "free".into(),
+        call_id: None,
+        thread_id: None,
+    });
+    rt.ingest_call_event(CallEvent::Rejected {
+        code: 486,
+        reason: "Busy".into(),
+        call_id: None,
+        thread_id: None,
+    });
+
+    let cs = rt.call_state.read().unwrap().clone();
+    assert_eq!(cs.call_id, Some(10));
+    assert_eq!(cs.state, "incoming");
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn filtered_call_view_keeps_group_leg_call_ids() {
+    let ws = TempWorkspace::new("leg-cids");
+    let mut allowed = HashSet::new();
+    allowed.insert("u_allow".into());
+    let rt = make_test_runtime(
+        McpConfig {
+            allowed_threads: Some(allowed),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 500,
+        caller_id: "u_allow".into(),
+        caller_name: "Group".into(),
+        is_video: true,
+        is_group: true,
+    });
+
+    let snap = CallSnapshot {
+        call_id: 500,
+        thread_id: "u_allow".into(),
+        partner_id: "u_allow".into(),
+        partner_name: "Group".into(),
+        is_video: true,
+        is_group: true,
+        is_caller: true,
+        is_connected: true,
+        duration_sec: 1,
+        group_active_uids: vec![1, 2],
+        leg_call_ids: vec![500, 501],
+    };
+    let (_, filtered, _) = rt.filtered_call_view(Some(snap));
+    assert_eq!(filtered.unwrap().leg_call_ids, vec![500, 501]);
+
+    let excluded = CallSnapshot {
+        call_id: 600,
+        thread_id: "u_blocked".into(),
+        partner_id: "u_blocked".into(),
+        partner_name: "Blocked".into(),
+        is_video: false,
+        is_group: false,
+        is_caller: false,
+        is_connected: true,
+        duration_sec: 1,
+        group_active_uids: vec![],
+        leg_call_ids: vec![600],
+    };
+    let (_, denied, _) = rt.filtered_call_view(Some(excluded));
+    assert!(denied.is_none());
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn video_frame_cleared_without_call_id_removes_owned_frames_when_published() {
+    let ws = TempWorkspace::new("frame-clr");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(901),
+        key: "call_remote".into(),
+        width: 2,
+        height: 2,
+        rgba: vec![0; 16],
+    });
+    assert!(rt.video_frames.read().unwrap().contains_key("call_remote"));
+
+    rt.ingest_call_event(CallEvent::VideoFrameCleared {
+        call_id: None,
+        key: "call_remote".into(),
+    });
+    assert!(!rt.video_frames.read().unwrap().contains_key("call_remote"));
+    rt.shutdown();
+}
+
+#[test]
+fn headless_frame_slot_preserves_pending_clear_when_frame_arrives_before_drain() {
+    let frames: HeadlessFrameMap =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (dummy_tx, _dummy_rx) = std::sync::mpsc::channel();
+    let tx_base = GuiTx::headless_with_frames(dummy_tx, Arc::clone(&frames), Arc::clone(&notify));
+
+    tx_base
+        .with_call_id(101)
+        .send(GuiEvent::StickerImageFailed {
+            key: "call_partner".into(),
+            permanent: true,
+        })
+        .unwrap();
+    tx_base
+        .with_call_id(101)
+        .send(GuiEvent::StickerImageReady {
+            key: "call_partner".into(),
+            image: ColorImage::new([1, 1], Color32::WHITE),
+        })
+        .unwrap();
+
+    {
+        let guard = frames.lock().unwrap();
+        let slot = guard.get("call_partner").expect("slot created");
+        assert_eq!(slot.pending_clear, Some(Some(101)));
+        assert_eq!(
+            slot.latest_frame.as_ref().map(|(cid, _)| *cid),
+            Some(Some(101))
+        );
+    }
+
+    tx_base
+        .with_call_id(202)
+        .send(GuiEvent::StickerImageFailed {
+            key: "call_partner".into(),
+            permanent: true,
+        })
+        .unwrap();
+    let guard = frames.lock().unwrap();
+    let slot = guard.get("call_partner").unwrap();
+    assert_eq!(slot.pending_clear, Some(None));
+    assert!(slot.latest_frame.is_none());
+}
+
+#[tokio::test]
+async fn call_bridge_answer_rejects_outbound_call_when_is_caller_true() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("answer-outbound");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(SeedActiveCallParams {
+            call_id: 5001,
+            partner_id: "u1",
+            is_caller: true,
+            is_video: false,
+            is_group: false,
+            mic_enabled: true,
+            cam_enabled: false,
+        })
+        .await;
+    let res = rt.call_bridge.answer_call_for_ack(5001, true, false).await;
+    assert!(res.is_err(), "outbound call must reject AnswerCall");
+
+    rt.call_bridge.clear_active_call_for_test().await;
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn call_bridge_set_media_state_merges_partial_flags_when_toggled_separately() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("media-merge");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(SeedActiveCallParams {
+            call_id: 5002,
+            partner_id: "u1",
+            is_caller: false,
+            is_video: true,
+            is_group: false,
+            mic_enabled: true,
+            cam_enabled: true,
+        })
+        .await;
+
+    let first = rt
+        .call_bridge
+        .set_media_state_for_ack(Some(5002), Some(false), None)
+        .await
+        .unwrap();
+    assert_eq!(first, Some((false, true)));
+
+    let second = rt
+        .call_bridge
+        .set_media_state_for_ack(Some(5002), None, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(second, Some((false, false)));
+
+    rt.call_bridge.clear_active_call_for_test().await;
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_record_audio_start_rejects_when_no_active_call() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("rec-no-call");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    rt.call_bridge.clear_active_call_for_test().await;
+
+    let res = execute_tool(&rt, "zalo_call_record_audio", &json!({ "action": "start" })).await;
+    assert!(res.is_error, "start without active call must reject");
+    assert!(!media::call_audio_recording_status().0);
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_record_audio_retry_recovers_failed_export_after_call_teardown() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("rec-retry-teardown");
+    let ro_path = ws.dir.join("readonly_probe.bin");
+    std::fs::write(&ro_path, b"probe").unwrap();
+
+    media::set_active_media_call_owner(Some(6001), 701);
+    media::start_call_audio_recording_for_call(6001, Some("u1".into()), false).unwrap();
+    media::push_rx_audio_tap_samples_for_gen(701, &[0.25f32; 1600]);
+    let mut ro_file = std::fs::File::open(&ro_path).unwrap();
+    assert!(
+        media::write_call_audio_recording_to_file_for_call_with_meta(
+            Some(6001),
+            Some("u1".into()),
+            false,
+            &mut ro_file,
+            &ro_path,
+            true,
+            true,
+        )
+        .is_err()
+    );
+
+    media::reset_call_audio_buffers();
+
+    let rt = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("u1".into()),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    let res = execute_tool(
+        &rt,
+        "zalo_call_record_audio",
+        &json!({ "action": "retry", "call_id": 6001, "file_name": "recovered_6001.wav" }),
+    )
+    .await;
+    assert!(!res.is_error, "retry failed: {}", res.json_payload);
+    assert_eq!(res.json_payload["action"], "retry");
+    assert_eq!(res.json_payload["call_id"], 6001);
+    let saved = PathBuf::from(res.json_payload["file"]["path"].as_str().unwrap());
+    assert!(std::fs::read(&saved).unwrap().starts_with(b"RIFF"));
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_record_audio_status_hides_other_thread_failed_exports_when_scoped() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("rec-status-scope");
+    let ro_path = ws.dir.join("readonly_probe.bin");
+    std::fs::write(&ro_path, b"probe").unwrap();
+
+    for (cid, tid, gen) in [(6101i64, "u1", 801u64), (6102i64, "u2", 802u64)] {
+        media::set_active_media_call_owner(Some(cid), gen);
+        media::start_call_audio_recording_for_call(cid, Some(tid.into()), false).unwrap();
+        media::push_rx_audio_tap_samples_for_gen(gen, &[0.2f32; 800]);
+        let mut ro_file = std::fs::File::open(&ro_path).unwrap();
+        assert!(
+            media::write_call_audio_recording_to_file_for_call_with_meta(
+                Some(cid),
+                Some(tid.into()),
+                false,
+                &mut ro_file,
+                &ro_path,
+                true,
+                true,
+            )
+            .is_err()
+        );
+    }
+    media::reset_call_audio_buffers();
+
+    let rt = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("u1".into()),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+    let res = execute_tool(
+        &rt,
+        "zalo_call_record_audio",
+        &json!({ "action": "status" }),
+    )
+    .await;
+    assert!(!res.is_error, "status err: {}", res.json_payload);
+    let exports = res.json_payload["failed_exports"].as_array().unwrap();
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0]["call_id"], 6101);
+    assert!(res.json_payload.get("global_failed_exports_ms").is_none());
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn zalo_call_status_redacts_audio_activity_when_call_is_outside_allowed_threads() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    let ws = TempWorkspace::new("call-status-redact-audio");
+    let rt = make_test_runtime(
+        McpConfig {
+            allowed_threads: Some(HashSet::from(["u_allow".into()])),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 9191,
+        caller_id: "u_secret".into(),
+        caller_name: "Secret".into(),
+        is_video: false,
+        is_group: false,
+    });
+    media::set_active_media_call_owner(Some(9191), 91);
+    media::start_call_audio_recording_for_call(9191, Some("u_secret".into()), false).unwrap();
+    assert_eq!(
+        media::enqueue_call_audio_pcm_for_call(9191, &[0.3f32; 320]).unwrap(),
+        320
+    );
+    assert_eq!(media::call_audio_queue_ms(), 20);
+
+    let status = execute_tool(&rt, "zalo_call_status", &json!({})).await;
+    assert!(!status.is_error, "status err: {}", status.json_payload);
+    assert_eq!(status.json_payload["call_state"]["state"], "free");
+    assert_eq!(
+        status.json_payload["audio"]["is_remote_speaking"],
+        json!(false)
+    );
+    assert_eq!(status.json_payload["audio"]["tx_queue_ms"], json!(0));
+    assert_eq!(status.json_payload["audio"]["rx_recording"], json!(false));
+    assert_eq!(status.json_payload["audio"]["rx_recorded_ms"], json!(0));
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn cancelled_reserved_dial_stays_rejected_after_more_than_64_cancellations() {
+    use zalo_rust::call::MakeCallAckError;
+
+    let ws = TempWorkspace::new("dial-cancel-retention-64");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    let mut dial_ids = Vec::with_capacity(70);
+    for _ in 0..70 {
+        dial_ids.push(rt.call_bridge.reserve_dial_id());
+    }
+    for &id in &dial_ids {
+        assert_eq!(rt.call_bridge.cancel_dial_ack(id).await, Ok(true));
+    }
+
+    let res = rt
+        .call_bridge
+        .make_call_with_reserved_id(dial_ids[0], "u1", "U1", None, false, false)
+        .await;
+    match res {
+        Err(MakeCallAckError::Rejected(msg)) => {
+            assert!(
+                msg.contains("đã bị hủy trước khi khởi tạo"),
+                "unexpected rejection reason: {msg}"
+            );
+        }
+        other => panic!(
+            "expected Rejected for cancelled dial ID {}, got {:?}",
+            dial_ids[0], other
+        ),
+    }
+
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn pending_media_state_overlays_unlinked_call_and_clears_on_reject() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("pending-media-sync");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(SeedActiveCallParams {
+            call_id: 5101,
+            partner_id: "u1",
+            is_caller: false,
+            is_video: true,
+            is_group: false,
+            mic_enabled: true,
+            cam_enabled: false,
+        })
+        .await;
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "calling".into(),
+        call_id: None,
+        thread_id: Some("u1".into()),
+    });
+
+    let set_res = execute_tool(
+        &rt,
+        "zalo_call_set_media",
+        &json!({ "is_on_mic": false, "is_on_cam": true }),
+    )
+    .await;
+    assert!(!set_res.is_error, "err={}", set_res.json_payload);
+
+    let (overlay_cs, _, _, redacted) =
+        rt.filtered_call_view_redacted(rt.call_bridge.snapshot().await);
+    assert!(!redacted);
+    assert!(!overlay_cs.mic_on);
+    assert!(overlay_cs.cam_on);
+
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "in_call".into(),
+        call_id: Some(5101),
+        thread_id: Some("u1".into()),
+    });
+    let (adopted_cs, _, _, _) = rt.filtered_call_view_redacted(None);
+    assert_eq!(adopted_cs.call_id, Some(5101));
+    assert!(!adopted_cs.mic_on);
+    assert!(adopted_cs.cam_on);
+
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "free".into(),
+        call_id: Some(5101),
+        thread_id: Some("u1".into()),
+    });
+    rt.call_bridge
+        .seed_active_call_for_test(SeedActiveCallParams {
+            call_id: 5102,
+            partner_id: "u1",
+            is_caller: false,
+            is_video: true,
+            is_group: false,
+            mic_enabled: true,
+            cam_enabled: false,
+        })
+        .await;
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "calling".into(),
+        call_id: None,
+        thread_id: Some("u1".into()),
+    });
+    let set_2 = execute_tool(
+        &rt,
+        "zalo_call_set_media",
+        &json!({ "is_on_mic": false, "is_on_cam": true }),
+    )
+    .await;
+    assert!(!set_2.is_error);
+    rt.ingest_call_event(CallEvent::Rejected {
+        code: -1,
+        reason: "busy".into(),
+        call_id: Some(5102),
+        thread_id: Some("u1".into()),
+    });
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "in_call".into(),
+        call_id: Some(5102),
+        thread_id: Some("u1".into()),
+    });
+    let (after_reject, _, _, _) = rt.filtered_call_view_redacted(None);
+    assert!(after_reject.mic_on);
+    assert!(!after_reject.cam_on);
+
+    rt.call_bridge.clear_active_call_for_test().await;
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn decline_call_dismisses_locally_when_remote_fails_and_teardown_helper_is_fail_closed() {
+    use zalo_rust::call::{answer_teardown_commands, AnswerSignalProgress};
+
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    let ws = TempWorkspace::new("answer-teardown");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(SeedActiveCallParams {
+            call_id: 5301,
+            partner_id: "u1",
+            is_caller: false,
+            is_video: false,
+            is_group: false,
+            mic_enabled: true,
+            cam_enabled: false,
+        })
+        .await;
+    let res = rt.call_bridge.answer_call_for_ack(5301, false, false).await;
+    assert!(
+        res.is_err(),
+        "decline with logged-out session must return Err"
+    );
+    assert!(
+        rt.call_bridge.snapshot().await.is_none(),
+        "local incoming call must still be dismissed immediately on decline"
+    );
+
+    assert_eq!(
+        answer_teardown_commands(
+            false,
+            AnswerSignalProgress {
+                attempted_402: true,
+                ..AnswerSignalProgress::default()
+            },
+            true
+        ),
+        vec![409, 406, 402]
+    );
+    assert_eq!(
+        answer_teardown_commands(
+            false,
+            AnswerSignalProgress {
+                succeeded_402: true,
+                ..AnswerSignalProgress::default()
+            },
+            false
+        ),
+        vec![409, 406]
+    );
+    assert_eq!(
+        answer_teardown_commands(
+            false,
+            AnswerSignalProgress {
+                attempted_402: true,
+                ..AnswerSignalProgress::default()
+            },
+            false
+        ),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        answer_teardown_commands(
+            true,
+            AnswerSignalProgress {
+                joined_12043: true,
+                ..AnswerSignalProgress::default()
+            },
+            false
+        ),
+        vec![12438]
+    );
+    assert_eq!(
+        answer_teardown_commands(
+            true,
+            AnswerSignalProgress {
+                attempted_12043: true,
+                joined_12436: true,
+                ..AnswerSignalProgress::default()
+            },
+            true
+        ),
+        vec![12438, 12437]
+    );
+    assert_eq!(
+        answer_teardown_commands(
+            true,
+            AnswerSignalProgress {
+                joined_12436: true,
+                ..AnswerSignalProgress::default()
+            },
+            false
+        ),
+        vec![12437]
+    );
+    assert_eq!(
+        answer_teardown_commands(
+            true,
+            AnswerSignalProgress {
+                attempted_12436: true,
+                ..AnswerSignalProgress::default()
+            },
+            true
+        ),
+        vec![12437]
+    );
+
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn read_only_allows_in_memory_capture_frame_but_blocks_save_to_disk() {
+    let ws = TempWorkspace::new("ro-capture-frame");
+    let dl_dir = ws.dir.join("dl");
+    let rt = make_test_runtime(
+        McpConfig {
+            read_only: true,
+            download_dir: dl_dir.clone(),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 4243,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: true,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(4243),
+        key: "call_remote_video".into(),
+        width: 2,
+        height: 2,
+        rgba: vec![255; 16],
+    });
+
+    let blocked = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote", "save_to_disk": true, "file_name": "blocked.png" }),
+    )
+    .await;
+    assert!(blocked.is_error);
+    assert!(blocked.json_payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("--mcp-read-only"));
+    assert!(!dl_dir.join("blocked.png").exists());
+
+    let allowed = execute_tool(
+        &rt,
+        "zalo_call_capture_frame",
+        &json!({ "source": "remote", "save_to_disk": false }),
+    )
+    .await;
+    assert!(
+        !allowed.is_error,
+        "in-memory capture_frame failed under read_only: {}",
+        allowed.json_payload
+    );
+    assert!(allowed.json_payload["saved_path"].is_null());
+    assert_eq!(allowed.content[1]["type"], "image");
+    assert_eq!(allowed.content[1]["mimeType"], "image/png");
+    let png_bytes = B64
+        .decode(allowed.content[1]["data"].as_str().unwrap())
+        .unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn app_lock_blocks_voip_tools_and_active_calls_resource_with_minus_32001() {
+    let ws = TempWorkspace::new("applock-voip");
+    let lock_path = ws.dir.join("app_lock.json");
+    let cfg_lock = AppLockConfig::create_enabled(PasscodeMode::Pin4, "1234").unwrap();
+    cfg_lock.save_to_path(&lock_path).unwrap();
+
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            app_lock_path: Some(lock_path),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    let st_resp = handle_mcp_message(
+        &rt,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "zalo_call_status", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_resp["error"]["code"], -32001);
+
+    let start_resp = handle_mcp_message(
+        &rt,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "zalo_call_start", "arguments": { "partner_id": "u1" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(start_resp["error"]["code"], -32001);
+
+    let res_resp = handle_mcp_message(
+        &rt,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "zalo://calls/active" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_resp["error"]["code"], -32001);
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn replace_session_clears_seeded_call_video_frames_audio_buffers_and_virtual_video() {
+    let _audio_lock = AUDIO_TEST_LOCK.lock().await;
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    media::set_virtual_video_source(None);
+
+    let ws = TempWorkspace::new("replace-session-voip");
+    let rt = make_test_runtime(
+        McpConfig {
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws.db_path(),
+    );
+
+    rt.call_bridge
+        .seed_active_call_for_test(SeedActiveCallParams {
+            call_id: 7777,
+            partner_id: "u1",
+            is_caller: false,
+            is_video: true,
+            is_group: false,
+            mic_enabled: true,
+            cam_enabled: true,
+        })
+        .await;
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 7777,
+        caller_id: "u1".into(),
+        caller_name: "An".into(),
+        is_video: true,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::VideoFrame {
+        call_id: Some(7777),
+        key: "call_remote_video".into(),
+        width: 2,
+        height: 2,
+        rgba: vec![255; 16],
+    });
+    media::set_virtual_video_source(Some("/tmp/fake_virtual_cam.png"));
+    assert_eq!(
+        media::enqueue_call_audio_pcm_for_call(7777, &[0.25f32; 320]).unwrap(),
+        320
+    );
+    media::start_call_audio_recording_for_call(7777, Some("u1".into()), false).unwrap();
+
+    assert!(rt.call_bridge.snapshot().await.is_some());
+    assert!(!rt.video_frames.read().unwrap().is_empty());
+    assert_eq!(media::call_audio_queue_ms(), 20);
+    assert!(media::call_audio_recording_status().0);
+    assert!(media::virtual_video_source().is_some());
+
+    rt.replace_session(Session::new(false, false, false).unwrap())
+        .await;
+
+    assert!(rt.call_bridge.snapshot().await.is_none());
+    let cs = rt.call_state.read().unwrap().clone();
+    assert_eq!(cs.state, "free");
+    assert!(cs.call_id.is_none());
+    assert!(rt.video_frames.read().unwrap().is_empty());
+    assert_eq!(media::call_audio_queue_ms(), 0);
+    assert!(!media::call_audio_recording_status().0);
+    assert!(media::virtual_video_source().is_none());
+
+    media::reset_call_audio_buffers();
+    media::clear_failed_rx_exports();
+    rt.shutdown();
+}
+
+#[tokio::test]
+async fn typed_bound_thread_redacts_opposite_type_call_and_tags_call_state_changed_is_group() {
+    let ws = TempWorkspace::new("typed-thread-voip");
+    let db = ws.db_path();
+    {
+        let mut st = MessageStore::open(&db).unwrap();
+        st.upsert_thread(&StoredThread {
+            thread_id: "1001".into(),
+            name: "Direct 1001".into(),
+            is_group: false,
+            last_ts: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    let rt = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("1001".into()),
+            download_dir: ws.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        db,
+    );
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 8801,
+        caller_id: "1001".into(),
+        caller_name: "Group 1001".into(),
+        is_video: false,
+        is_group: true,
+    });
+    let redacted_st = execute_tool(&rt, "zalo_call_status", &json!({})).await;
+    assert!(!redacted_st.is_error);
+    assert_eq!(redacted_st.json_payload["call_state"]["state"], "free");
+    assert!(redacted_st.json_payload["call_state"]["call_id"].is_null());
+
+    rt.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 8802,
+        caller_id: "1001".into(),
+        caller_name: "Direct 1001".into(),
+        is_video: false,
+        is_group: false,
+    });
+    rt.ingest_call_event(CallEvent::StateChanged {
+        state: "in_call".into(),
+        call_id: Some(8802),
+        thread_id: Some("1001".into()),
+    });
+    let direct_evs = rt.events.events_since(0, None, None, 100);
+    let state_ev = direct_evs
+        .iter()
+        .find(|e| e.kind == "call_state_changed" && e.data.get("call_id") == Some(&json!(8802)))
+        .expect("direct call_state_changed event emitted");
+    assert_eq!(state_ev.is_group, Some(false));
+    assert_eq!(state_ev.data["is_group"], json!(false));
+    assert!(
+        !direct_evs
+            .iter()
+            .any(|e| e.data.get("call_id") == Some(&json!(8801))),
+        "opposite-type group call must not emit event"
+    );
+    rt.shutdown();
+
+    let ws_grp = TempWorkspace::new("typed-thread-voip-grp");
+    let rt_grp = make_test_runtime(
+        McpConfig {
+            bound_thread: Some("group_999".into()),
+            download_dir: ws_grp.dir.join("dl"),
+            ..McpConfig::default()
+        },
+        ws_grp.db_path(),
+    );
+    rt_grp.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 8803,
+        caller_id: "999".into(),
+        caller_name: "Direct 999".into(),
+        is_video: false,
+        is_group: false,
+    });
+    let grp_redacted = execute_tool(&rt_grp, "zalo_call_status", &json!({})).await;
+    assert_eq!(grp_redacted.json_payload["call_state"]["state"], "free");
+
+    rt_grp.ingest_call_event(CallEvent::IncomingCall {
+        call_id: 8804,
+        caller_id: "999".into(),
+        caller_name: "Group 999".into(),
+        is_video: false,
+        is_group: true,
+    });
+    rt_grp.ingest_call_event(CallEvent::StateChanged {
+        state: "in_call".into(),
+        call_id: Some(8804),
+        thread_id: Some("999".into()),
+    });
+    let grp_evs = rt_grp.events.events_since(0, None, None, 100);
+    let grp_state_ev = grp_evs
+        .iter()
+        .find(|e| e.kind == "call_state_changed" && e.data.get("call_id") == Some(&json!(8804)))
+        .expect("group call_state_changed event emitted");
+    assert_eq!(grp_state_ev.is_group, Some(true));
+    assert_eq!(grp_state_ev.data["is_group"], json!(true));
+    rt_grp.shutdown();
 }

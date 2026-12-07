@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch, Mutex};
 
+use crate::call::{CallBridge, CallEvent, CallSnapshot, CtrlPollState};
 use crate::chat::{self, PollState, Thread};
 use crate::qr::QrLogin;
 use crate::scheduler;
@@ -76,6 +77,14 @@ fn check_configured_history_owner(conn: &rusqlite::Connection, uin: &str) -> Res
 /// Return `true` when an [`anyhow::Error`] carries [`ProfileAccessDenied`].
 pub fn is_profile_access_denied_err(err: &anyhow::Error) -> bool {
     err.is::<ProfileAccessDenied>()
+}
+
+/// Return current Unix epoch timestamp in milliseconds.
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| crate::login::unix_now() * 1000)
 }
 
 /// Resolve the SQLite path for an active UIN, respecting an explicit non-empty `configured_db`
@@ -379,6 +388,17 @@ pub fn match_autoreply_rule(
     None
 }
 
+/// Cached decoded RGBA video frame captured from local or remote VoIP streams.
+#[derive(Debug, Clone)]
+pub struct CapturedVideoFrame {
+    pub call_id: Option<i64>,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub captured_at_unix: i64,
+    pub captured_at_ms: i64,
+}
+
 /// Point-in-time session snapshot tying `session`, `uin`, `db_path`, and generation counter together.
 #[derive(Clone)]
 pub struct SessionContext {
@@ -386,6 +406,51 @@ pub struct SessionContext {
     pub session: Session,
     pub uin: String,
     pub db_path: Option<String>,
+}
+
+/// Live VoIP call status tracked by [`McpRuntime`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallRuntimeState {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_dial_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_name: Option<String>,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub mic_on: bool,
+    pub cam_on: bool,
+    pub last_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reject_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reject_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+}
+
+impl Default for CallRuntimeState {
+    fn default() -> Self {
+        Self {
+            state: "free".into(),
+            call_id: None,
+            pending_dial_id: None,
+            partner_id: None,
+            partner_name: None,
+            is_video: false,
+            is_group: false,
+            mic_on: true,
+            cam_on: false,
+            last_status: String::new(),
+            last_reject_code: None,
+            last_reject_reason: None,
+            started_at_ms: None,
+        }
+    }
 }
 
 const MAX_MCP_HTTP_SESSIONS: usize = 128;
@@ -422,6 +487,9 @@ pub struct McpRuntime {
     pub db_path: String,
     pub config: Arc<McpConfig>,
     pub events: Arc<McpEventBus>,
+    pub call_bridge: Arc<CallBridge>,
+    pub call_state: Arc<RwLock<CallRuntimeState>>,
+    pub video_frames: Arc<RwLock<HashMap<String, CapturedVideoFrame>>>,
     /// Generation-tagged `lp_chat` cursor `(session_gen, PollState)` reset atomically on account switches.
     pub poll_state: Arc<Mutex<(u64, PollState)>>,
     pub poll_lock: Arc<Mutex<()>>,
@@ -430,6 +498,7 @@ pub struct McpRuntime {
     pub log_level: Arc<std::sync::Mutex<String>>,
     pub download_hook: RwLock<Option<DownloadHook>>,
     bound_thread_is_group: RwLock<Option<(u64, bool)>>,
+    pending_media_state: RwLock<Option<(i64, bool, bool)>>,
     session_gen: AtomicU64,
     pending_poll_batch: Arc<Mutex<Option<PendingPollBatch>>>,
     poll_baseline: Arc<Mutex<(u64, String)>>,
@@ -442,15 +511,20 @@ pub struct McpRuntime {
 }
 
 impl McpRuntime {
-    /// Initialize a headless `McpRuntime` for MCP/REST request execution and background sync.
+    /// Initialize a headless `McpRuntime`, spawning `CallBridge::spawn_headless` and wiring [`CallEvent`] ingestion.
     pub fn new(session: Arc<Mutex<Session>>, db_path: String, config: McpConfig) -> Arc<Self> {
-        let (shutdown_tx, _) = watch::channel(false);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<CallEvent>(128);
+        let call_bridge = Arc::new(CallBridge::spawn_headless(session.clone(), ev_tx));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        Arc::new(Self {
+        let runtime = Arc::new(Self {
             session,
             db_path,
             config: Arc::new(config),
             events: Arc::new(McpEventBus::new()),
+            call_bridge,
+            call_state: Arc::new(RwLock::new(CallRuntimeState::default())),
+            video_frames: Arc::new(RwLock::new(HashMap::new())),
             poll_state: Arc::new(Mutex::new((1, PollState::default()))),
             poll_lock: Arc::new(Mutex::new(())),
             pending_qr: Arc::new(Mutex::new(None)),
@@ -458,6 +532,7 @@ impl McpRuntime {
             log_level: Arc::new(std::sync::Mutex::new("info".to_string())),
             download_hook: RwLock::new(None),
             bound_thread_is_group: RwLock::new(None),
+            pending_media_state: RwLock::new(None),
             session_gen: AtomicU64::new(1),
             pending_poll_batch: Arc::new(Mutex::new(None)),
             poll_baseline: Arc::new(Mutex::new((0, String::new()))),
@@ -467,7 +542,28 @@ impl McpRuntime {
             scheduler_owner: format!("mcp-{}", std::process::id()),
             workers_started: AtomicBool::new(false),
             shutdown_tx,
-        })
+        });
+
+        let rt_ev = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_ev = ev_rx.recv() => {
+                        match maybe_ev {
+                            Some(ev) => rt_ev.ingest_call_event(ev),
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        runtime
     }
 
     /// Return `true` after [`Self::shutdown`] has signaled runtime shutdown.
@@ -668,6 +764,16 @@ impl McpRuntime {
         }
         self.events.clear_buffer();
         self.clear_mcp_sessions();
+        self.call_bridge.reset_for_session_change().await;
+        if let Ok(mut pending) = self.pending_media_state.write() {
+            *pending = None;
+        }
+        if let Ok(mut cs) = self.call_state.write() {
+            *cs = CallRuntimeState::default();
+        }
+        if let Ok(mut vf) = self.video_frames.write() {
+            vf.clear();
+        }
     }
 
     /// Execute one serialized message-polling cycle under `poll_lock`, retaining fetched batches across
@@ -997,10 +1103,519 @@ impl McpRuntime {
         }
     }
 
-    /// Signal all background loops to stop cleanly and terminate active HTTP MCP sessions.
+    fn cached_bound_thread_is_group(&self) -> Option<bool> {
+        let cur_gen = self.current_session_gen();
+        self.bound_thread_is_group
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .and_then(|(gen, latched)| (gen == cur_gen).then_some(latched))
+            .or_else(|| {
+                self.config
+                    .bound_thread
+                    .as_deref()
+                    .filter(|b| super::config::is_group_thread_alias(b))
+                    .map(|_| true)
+            })
+    }
+
+    /// Return thread-authorized `(call_state, live_snapshot, available_frame_keys)` with disallowed
+    /// call details and stale video frames redacted.
+    pub fn filtered_call_view(
+        &self,
+        live: Option<CallSnapshot>,
+    ) -> (CallRuntimeState, Option<CallSnapshot>, Vec<String>) {
+        let (cs, live_out, frames, _) = self.filtered_call_view_redacted(live);
+        (cs, live_out, frames)
+    }
+
+    /// Record acknowledged mic/cam flags for `call_id` or stage them until `StateChanged` assigns
+    /// `call_state.call_id`, ignoring stale acknowledgements for ended or different calls.
+    pub(crate) fn record_acked_media_state(&self, call_id: i64, mic_on: bool, cam_on: bool) {
+        if let Ok(mut cs) = self.call_state.write() {
+            if let Ok(mut pending) = self.pending_media_state.write() {
+                if cs.state != "free" && cs.call_id == Some(call_id) {
+                    cs.mic_on = mic_on;
+                    cs.cam_on = cam_on;
+                    if pending.is_some_and(|(cid, _, _)| cid == call_id) {
+                        *pending = None;
+                    }
+                } else if cs.state != "free" && cs.call_id.is_none() {
+                    *pending = Some((call_id, mic_on, cam_on));
+                }
+            }
+        }
+    }
+
+    /// Thread-authorized view helper returning `(call_state, live_snapshot, available_frame_keys, redacted)`
+    /// where `redacted` is `true` whenever a disallowed live or cached call was stripped.
+    pub fn filtered_call_view_redacted(
+        &self,
+        live: Option<CallSnapshot>,
+    ) -> (CallRuntimeState, Option<CallSnapshot>, Vec<String>, bool) {
+        self.filtered_call_view_redacted_with_hint(live, self.cached_bound_thread_is_group())
+    }
+
+    /// Type-aware variant of [`Self::filtered_call_view_redacted`] taking an explicit `bound_hint`.
+    pub fn filtered_call_view_redacted_with_hint(
+        &self,
+        live: Option<CallSnapshot>,
+        bound_hint: Option<bool>,
+    ) -> (CallRuntimeState, Option<CallSnapshot>, Vec<String>, bool) {
+        let live_forbidden = live.as_ref().is_some_and(|snap| {
+            let tid = if snap.thread_id.is_empty() {
+                snap.partner_id.as_str()
+            } else {
+                snap.thread_id.as_str()
+            };
+            !self.config.is_thread_allowed(tid)
+                || !self
+                    .config
+                    .is_thread_allowed_typed(tid, snap.is_group, bound_hint)
+        });
+        let mut cs = self
+            .call_state
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let cs_forbidden = cs.partner_id.as_deref().is_some_and(|tid| {
+            !self.config.is_thread_allowed(tid)
+                || !self
+                    .config
+                    .is_thread_allowed_typed(tid, cs.is_group, bound_hint)
+        });
+
+        if live_forbidden || cs_forbidden {
+            let redacted = CallRuntimeState {
+                mic_on: cs.mic_on,
+                cam_on: cs.cam_on,
+                ..CallRuntimeState::default()
+            };
+            return (redacted, None, Vec::new(), true);
+        }
+
+        if cs.state != "free" && cs.call_id.is_none() {
+            if let Some(ref snap) = live {
+                if let Ok(pending) = self.pending_media_state.read() {
+                    if let Some((p_cid, p_mic, p_cam)) = *pending {
+                        if p_cid == snap.call_id {
+                            cs.mic_on = p_mic;
+                            cs.cam_on = p_cam;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut visible_cids: Vec<i64> = Vec::new();
+        if let Some(ref snap) = live {
+            if !visible_cids.contains(&snap.call_id) {
+                visible_cids.push(snap.call_id);
+            }
+            for &leg_cid in &snap.leg_call_ids {
+                if !visible_cids.contains(&leg_cid) {
+                    visible_cids.push(leg_cid);
+                }
+            }
+        }
+        if let Some(cid) = cs.call_id {
+            if !visible_cids.contains(&cid) {
+                visible_cids.push(cid);
+            }
+        }
+        let started_ms = cs.started_at_ms;
+        let frame_keys = if visible_cids.is_empty() {
+            Vec::new()
+        } else {
+            self.video_frames
+                .read()
+                .ok()
+                .map(|frames| {
+                    let mut keys: Vec<String> = frames
+                        .iter()
+                        .filter(|(_, f)| {
+                            f.call_id.is_some_and(|cid| visible_cids.contains(&cid))
+                                && started_ms.is_none_or(|start| f.captured_at_ms >= start)
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    keys.sort();
+                    keys
+                })
+                .unwrap_or_default()
+        };
+        (cs, live, frame_keys, false)
+    }
+
+    /// Signal all background loops and the call bridge to stop cleanly and terminate active HTTP MCP sessions.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.call_bridge.shutdown();
         self.clear_mcp_sessions();
+    }
+
+    /// Ingest a [`CallEvent`] emitted by `CallBridge`, updating live call state,
+    /// caching video frames, and publishing [`super::events::McpEvent`] entries when unlocked.
+    pub fn ingest_call_event(&self, ev: CallEvent) {
+        let bound_hint = self.cached_bound_thread_is_group();
+        match ev {
+            CallEvent::IncomingCall {
+                call_id,
+                caller_id,
+                caller_name,
+                is_video,
+                is_group,
+            } => {
+                if let Ok(mut frames) = self.video_frames.write() {
+                    frames.retain(|_, f| f.call_id == Some(call_id));
+                }
+                if let Ok(mut cs) = self.call_state.write() {
+                    cs.state = "incoming".into();
+                    cs.call_id = Some(call_id);
+                    cs.pending_dial_id = None;
+                    cs.partner_id = Some(caller_id.clone());
+                    cs.partner_name = Some(caller_name.clone());
+                    cs.is_video = is_video;
+                    cs.is_group = is_group;
+                    cs.cam_on = is_video;
+                    cs.started_at_ms = Some(unix_now_ms());
+                    cs.last_reject_code = None;
+                    cs.last_reject_reason = None;
+                    if let Ok(mut pending) = self.pending_media_state.write() {
+                        if let Some((p_cid, p_mic, p_cam)) = *pending {
+                            if p_cid == call_id {
+                                cs.mic_on = p_mic;
+                                cs.cam_on = p_cam;
+                                *pending = None;
+                            }
+                        }
+                    }
+                }
+                let allowed = self.config.is_thread_allowed(&caller_id)
+                    && self
+                        .config
+                        .is_thread_allowed_typed(&caller_id, is_group, bound_hint);
+                if !self.is_app_locked() && allowed {
+                    self.events.publish(
+                        "call_incoming",
+                        Some(caller_id.clone()),
+                        json!({
+                            "call_id": call_id,
+                            "caller_id": caller_id,
+                            "caller_name": caller_name,
+                            "is_video": is_video,
+                            "is_group": is_group,
+                        }),
+                    );
+                }
+            }
+            CallEvent::StateChanged {
+                state,
+                call_id,
+                thread_id,
+            } => {
+                let (eff_cid, partner_tid, ev_is_group, tid_allowed, owns_active) =
+                    if let Ok(mut cs) = self.call_state.write() {
+                        let eff_cid = call_id;
+                        let owns_active = match (call_id, cs.call_id) {
+                            (Some(ev_cid), Some(cur_cid)) => ev_cid == cur_cid,
+                            (Some(_), None) => {
+                                thread_id.is_none()
+                                    || cs.partner_id.is_none()
+                                    || cs.partner_id == thread_id
+                            }
+                            (None, Some(_)) => false,
+                            (None, None) => {
+                                if thread_id.is_none() {
+                                    cs.pending_dial_id.is_none() && cs.partner_id.is_none()
+                                } else {
+                                    cs.partner_id.is_none() || cs.partner_id == thread_id
+                                }
+                            }
+                        };
+                        let eff_tid = thread_id.or_else(|| {
+                            if call_id.is_some() && owns_active {
+                                cs.partner_id.clone()
+                            } else {
+                                None
+                            }
+                        });
+                        let ev_is_group = if owns_active {
+                            cs.is_group
+                                || eff_tid
+                                    .as_deref()
+                                    .is_some_and(super::config::is_group_thread_alias)
+                        } else {
+                            eff_tid
+                                .as_deref()
+                                .is_some_and(super::config::is_group_thread_alias)
+                        };
+                        let allowed = eff_tid.as_deref().is_none_or(|tid| {
+                            self.config.is_thread_allowed(tid)
+                                && self
+                                    .config
+                                    .is_thread_allowed_typed(tid, ev_is_group, bound_hint)
+                        });
+                        if owns_active {
+                            if state == "free" {
+                                cs.state = "free".into();
+                                cs.call_id = None;
+                                cs.pending_dial_id = None;
+                                cs.partner_id = None;
+                                cs.partner_name = None;
+                                cs.is_video = false;
+                                cs.is_group = false;
+                                cs.mic_on = true;
+                                cs.cam_on = false;
+                                cs.started_at_ms = None;
+                                if let Ok(mut pending) = self.pending_media_state.write() {
+                                    *pending = None;
+                                }
+                            } else {
+                                cs.state = state.clone();
+                                if let Some(ev_cid) = call_id {
+                                    cs.call_id = Some(ev_cid);
+                                    cs.pending_dial_id = None;
+                                    if let Ok(mut pending) = self.pending_media_state.write() {
+                                        if let Some((p_cid, p_mic, p_cam)) = *pending {
+                                            if p_cid == ev_cid {
+                                                cs.mic_on = p_mic;
+                                                cs.cam_on = p_cam;
+                                                *pending = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                if eff_tid.is_some() && cs.partner_id.is_none() {
+                                    cs.partner_id = eff_tid.clone();
+                                }
+                                if cs.started_at_ms.is_none() {
+                                    cs.started_at_ms = Some(unix_now_ms());
+                                }
+                            }
+                        } else if state == "free" {
+                            if let Some(ev_cid) = call_id {
+                                if let Ok(mut pending) = self.pending_media_state.write() {
+                                    if pending.is_some_and(|(p_cid, _, _)| p_cid == ev_cid) {
+                                        *pending = None;
+                                    }
+                                }
+                            }
+                        }
+                        (eff_cid, eff_tid, ev_is_group, allowed, owns_active)
+                    } else {
+                        let ev_is_group = thread_id
+                            .as_deref()
+                            .is_some_and(super::config::is_group_thread_alias);
+                        (call_id, thread_id, ev_is_group, false, false)
+                    };
+                if state == "free" {
+                    if let Ok(mut frames) = self.video_frames.write() {
+                        if let Some(ev_cid) = call_id {
+                            frames.retain(|_, f| f.call_id != Some(ev_cid));
+                        } else if owns_active {
+                            frames.retain(|_, f| f.call_id.is_some());
+                        }
+                    }
+                }
+                if !self.is_app_locked() && tid_allowed {
+                    let mut data = json!({ "state": state, "is_group": ev_is_group });
+                    if let Some(cid) = eff_cid {
+                        data["call_id"] = json!(cid);
+                    }
+                    self.events.publish("call_state_changed", partner_tid, data);
+                }
+            }
+            CallEvent::Rejected {
+                code,
+                reason,
+                call_id,
+                thread_id,
+            } => {
+                let (eff_cid, partner_tid, ev_is_group, tid_allowed, owns_active) =
+                    if let Ok(mut cs) = self.call_state.write() {
+                        let eff_cid = call_id;
+                        let owns_active = match (call_id, cs.call_id) {
+                            (Some(ev_cid), Some(cur_cid)) => ev_cid == cur_cid,
+                            (Some(_), None) => {
+                                thread_id.is_none()
+                                    || cs.partner_id.is_none()
+                                    || cs.partner_id == thread_id
+                            }
+                            (None, Some(_)) => false,
+                            (None, None) => {
+                                if thread_id.is_none() {
+                                    cs.pending_dial_id.is_none() && cs.partner_id.is_none()
+                                } else {
+                                    cs.partner_id.is_none() || cs.partner_id == thread_id
+                                }
+                            }
+                        };
+                        let eff_tid = thread_id.or_else(|| {
+                            if call_id.is_some() && owns_active {
+                                cs.partner_id.clone()
+                            } else {
+                                None
+                            }
+                        });
+                        let ev_is_group = if owns_active {
+                            cs.is_group
+                                || eff_tid
+                                    .as_deref()
+                                    .is_some_and(super::config::is_group_thread_alias)
+                        } else {
+                            eff_tid
+                                .as_deref()
+                                .is_some_and(super::config::is_group_thread_alias)
+                        };
+                        let allowed = eff_tid.as_deref().is_none_or(|tid| {
+                            self.config.is_thread_allowed(tid)
+                                && self
+                                    .config
+                                    .is_thread_allowed_typed(tid, ev_is_group, bound_hint)
+                        });
+                        if owns_active {
+                            cs.state = "free".into();
+                            cs.call_id = None;
+                            cs.pending_dial_id = None;
+                            cs.partner_id = None;
+                            cs.partner_name = None;
+                            cs.is_video = false;
+                            cs.is_group = false;
+                            cs.mic_on = true;
+                            cs.cam_on = false;
+                            cs.started_at_ms = None;
+                            if allowed {
+                                cs.last_reject_code = Some(code);
+                                cs.last_reject_reason = Some(reason.clone());
+                            }
+                        }
+                        if let Ok(mut pending) = self.pending_media_state.write() {
+                            if owns_active
+                                || call_id.is_some_and(|ev_cid| {
+                                    pending.is_some_and(|(p_cid, _, _)| p_cid == ev_cid)
+                                })
+                            {
+                                *pending = None;
+                            }
+                        }
+                        (eff_cid, eff_tid, ev_is_group, allowed, owns_active)
+                    } else {
+                        let ev_is_group = thread_id
+                            .as_deref()
+                            .is_some_and(super::config::is_group_thread_alias);
+                        (call_id, thread_id, ev_is_group, false, false)
+                    };
+                if let Ok(mut frames) = self.video_frames.write() {
+                    if let Some(ev_cid) = call_id {
+                        frames.retain(|_, f| f.call_id != Some(ev_cid));
+                    } else if owns_active {
+                        frames.retain(|_, f| f.call_id.is_some());
+                    }
+                }
+                if !self.is_app_locked() && tid_allowed {
+                    let mut data =
+                        json!({ "code": code, "reason": reason, "is_group": ev_is_group });
+                    if let Some(cid) = eff_cid {
+                        data["call_id"] = json!(cid);
+                    }
+                    self.events.publish("call_rejected", partner_tid, data);
+                }
+            }
+            CallEvent::VideoFrame {
+                call_id,
+                key,
+                width,
+                height,
+                rgba,
+            } => {
+                if let Ok(mut frames) = self.video_frames.write() {
+                    frames.insert(
+                        key,
+                        CapturedVideoFrame {
+                            call_id,
+                            width,
+                            height,
+                            rgba,
+                            captured_at_unix: crate::login::unix_now(),
+                            captured_at_ms: unix_now_ms(),
+                        },
+                    );
+                }
+            }
+            CallEvent::VideoFrameCleared { call_id, key } => {
+                if let Ok(mut frames) = self.video_frames.write() {
+                    if call_id.is_none() || frames.get(&key).is_some_and(|f| f.call_id == call_id) {
+                        frames.remove(&key);
+                    }
+                }
+            }
+            CallEvent::StatusUpdate {
+                message,
+                call_id,
+                thread_id,
+            } => {
+                let (eff_cid, eff_tid, ev_is_group, tid_allowed) =
+                    if let Ok(mut cs) = self.call_state.write() {
+                        let owns_active = match (call_id, cs.call_id) {
+                            (Some(ev_cid), Some(cur_cid)) => ev_cid == cur_cid,
+                            (Some(_), None) => {
+                                thread_id.is_none()
+                                    || cs.partner_id.is_none()
+                                    || cs.partner_id == thread_id
+                            }
+                            (None, Some(_)) => false,
+                            (None, None) => {
+                                if thread_id.is_none() {
+                                    cs.pending_dial_id.is_none() && cs.partner_id.is_none()
+                                } else {
+                                    cs.partner_id.is_none() || cs.partner_id == thread_id
+                                }
+                            }
+                        };
+                        let eff_tid = thread_id.or_else(|| {
+                            if call_id.is_some() && owns_active {
+                                cs.partner_id.clone()
+                            } else {
+                                None
+                            }
+                        });
+                        let ev_is_group = if owns_active {
+                            cs.is_group
+                                || eff_tid
+                                    .as_deref()
+                                    .is_some_and(super::config::is_group_thread_alias)
+                        } else {
+                            eff_tid
+                                .as_deref()
+                                .is_some_and(super::config::is_group_thread_alias)
+                        };
+                        let allowed = eff_tid.as_deref().is_none_or(|tid| {
+                            self.config.is_thread_allowed(tid)
+                                && self
+                                    .config
+                                    .is_thread_allowed_typed(tid, ev_is_group, bound_hint)
+                        });
+                        if allowed && owns_active {
+                            cs.last_status = message.clone();
+                        }
+                        (call_id, eff_tid, ev_is_group, allowed)
+                    } else {
+                        let ev_is_group = thread_id
+                            .as_deref()
+                            .is_some_and(super::config::is_group_thread_alias);
+                        (call_id, thread_id, ev_is_group, false)
+                    };
+                if !tid_allowed || self.is_app_locked() {
+                    return;
+                }
+                let mut payload = json!({ "message": message, "is_group": ev_is_group });
+                if let Some(cid) = eff_cid {
+                    payload["call_id"] = json!(cid);
+                }
+                self.events.publish("status", eff_tid, payload);
+            }
+        }
     }
 
     /// Subscribe to runtime shutdown notifications.
@@ -1135,6 +1750,11 @@ impl McpRuntime {
                                                 continue;
                                             }
                                             let data_node = ev.payload.get("data").unwrap_or(&ev.payload);
+                                            if !rt.is_app_locked() {
+                                                for voip_ev in crate::call::extract_voip_controls(data_node) {
+                                                    rt.call_bridge.handle_control_event(voip_ev);
+                                                }
+                                            }
                                             crate::chat::dispatch_file_done_controls(data_node);
                                             if ev.is_chat_ish() {
                                                 let mut ws_threads = Vec::new();
@@ -1170,6 +1790,60 @@ impl McpRuntime {
                         ws_rx = None;
                         ws_sek.clear();
                         ws_gen = 0;
+                        tokio::select! {
+                            _ = shut.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        }
+                    }
+                }
+            });
+        }
+
+        {
+            let rt = Arc::clone(self);
+            let mut shut = self.shutdown_tx.subscribe();
+            let cps = Arc::new(Mutex::new(CtrlPollState::default()));
+            tokio::spawn(async move {
+                let mut last_uin = String::new();
+                let mut last_gen: u64 = 0;
+                loop {
+                    if *shut.borrow() {
+                        break;
+                    }
+                    if rt.is_app_locked() {
+                        tokio::select! {
+                            _ = shut.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
+                        continue;
+                    }
+                    let ctx = rt.snapshot_session_context().await;
+                    if ctx.gen != last_gen || ctx.uin != last_uin {
+                        *cps.lock().await = CtrlPollState::default();
+                        last_gen = ctx.gen;
+                        last_uin = ctx.uin.clone();
+                    }
+                    if ctx.session.login.is_some() {
+                        let poll_fut = async {
+                            let mut st = cps.lock().await;
+                            crate::call::poll_control_events_full(&ctx.session, &mut st).await
+                        };
+                        tokio::select! {
+                            _ = shut.changed() => break,
+                            res = poll_fut => {
+                                if rt.current_session_gen() != ctx.gen || rt.is_app_locked() {
+                                    continue;
+                                }
+                                if let Ok(polled) = res {
+                                    for ev in polled.voip {
+                                        rt.call_bridge.handle_control_event(ev);
+                                    }
+                                } else {
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                }
+                            }
+                        }
+                    } else {
                         tokio::select! {
                             _ = shut.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(3)) => {}

@@ -10,10 +10,13 @@ use image::ImageEncoder;
 use serde_json::{json, Value};
 
 use crate::account_manager;
+use crate::audio;
+use crate::call;
 use crate::chat::{self, ChatMessage, Thread};
 use crate::data_dir;
 use crate::history_sync;
 use crate::login;
+use crate::media;
 use crate::media_resources;
 use crate::qr;
 use crate::scheduler;
@@ -478,6 +481,110 @@ pub fn list_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_def(
+            "zalo_call_start",
+            "Bắt đầu cuộc gọi thoại hoặc video (1-1 hoặc nhóm) qua bộ máy VoIP Pure-Rust của ctdozlite",
+            json!({
+                "type": "object",
+                "properties": {
+                    "partner_id": { "type": "string", "description": "ID người nhận hoặc ID nhóm" },
+                    "partner_name": { "type": "string", "description": "Tên hiển thị của đối phương hoặc nhóm" },
+                    "is_video": { "type": "boolean", "description": "true nếu là cuộc gọi video (mặc định false)" },
+                    "is_group": { "type": "boolean", "description": "true nếu gọi nhóm (mặc định false)" },
+                    "virtual_audio_only": { "type": "boolean", "description": "true để chạy chế độ âm thanh ảo headless không dùng mic/loa vật lý" }
+                },
+                "required": ["partner_id"]
+            }),
+        ),
+        tool_def(
+            "zalo_call_answer",
+            "Chấp nhận hoặc từ chối cuộc gọi VoIP/Video đang đến",
+            json!({
+                "type": "object",
+                "properties": {
+                    "accept": { "type": "boolean", "description": "true để nghe máy, false để từ chối" },
+                    "cam_start_off": { "type": "boolean", "description": "true để tắt camera khi bắt đầu nhận cuộc gọi video" },
+                    "virtual_audio_only": { "type": "boolean", "description": "true để chạy chế độ âm thanh ảo headless" }
+                },
+                "required": ["accept"]
+            }),
+        ),
+        tool_def(
+            "zalo_call_end",
+            "Kết thúc hoặc hủy cuộc gọi đang diễn ra",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
+            "zalo_call_status",
+            "Xem trạng thái cuộc gọi hiện tại, mức âm thanh, hàng đợi phát WAV, ghi âm STT và các khung hình video sẵn có",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
+            "zalo_call_set_media",
+            "Điều khiển mic, camera, gain, thiết bị âm thanh/hình ảnh hoặc nguồn video ảo (ảnh/video) trong cuộc gọi",
+            json!({
+                "type": "object",
+                "properties": {
+                    "is_on_mic": { "type": "boolean", "description": "Bật/tắt micro" },
+                    "is_on_cam": { "type": "boolean", "description": "Bật/tắt camera" },
+                    "mic_gain_percent": { "type": "integer", "description": "Độ nhạy micro (0..200%)" },
+                    "mic_device": { "type": "string", "description": "Tên thiết bị micro" },
+                    "camera_device": { "type": "string", "description": "Tên thiết bị camera" },
+                    "virtual_audio_only": { "type": "boolean", "description": "Bật/tắt chế độ âm thanh ảo headless" },
+                    "virtual_video_path": { "type": "string", "description": "Đường dẫn ảnh hoặc video làm camera ảo (truyền chuỗi rỗng để xóa)" }
+                }
+            }),
+        ),
+        tool_def(
+            "zalo_call_list_devices",
+            "Liệt kê danh sách thiết bị micro, loa, camera trên máy và kiểm tra trạng thái ffmpeg",
+            json!({
+                "type": "object",
+                "properties": {
+                    "refresh": { "type": "boolean", "description": "true để quét lại phần cứng" }
+                }
+            }),
+        ),
+        tool_def(
+            "zalo_call_send_audio",
+            "Phát âm thanh (tệp WAV hoặc audio base64 từ TTS) vào luồng thoại đi của cuộc gọi hoặc xóa hàng đợi phát",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "clear"], "description": "'play' để xếp hàng phát hoặc 'clear' để xóa hàng đợi" },
+                    "file_path": { "type": "string", "description": "Đường dẫn tệp âm thanh (WAV dùng Pure-Rust; định dạng khác qua ffmpeg)" },
+                    "audio_base64": { "type": "string", "description": "Nội dung âm thanh dạng base64 (WAV hoặc codec hỗ trợ bởi ffmpeg)" }
+                },
+                "required": ["action"]
+            }),
+        ),
+        tool_def(
+            "zalo_call_record_audio",
+            "Ghi âm giọng nói từ đầu bên kia cuộc gọi ra tệp WAV 16 kHz mono để AI Agent nhận diện giọng nói (STT)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "snapshot", "stop", "status", "retry"], "description": "Điều khiển phiên ghi âm cuộc gọi (dùng 'retry' để lưu lại bản ghi lỗi sau khi kết thúc cuộc gọi)" },
+                    "call_id": { "type": "integer", "description": "Tùy chọn: call_id của bản ghi lỗi cần lưu lại khi action='retry'" },
+                    "file_name": { "type": "string", "description": "Tên tệp WAV đầu ra khi snapshot/stop/retry" },
+                    "clear": { "type": "boolean", "description": "Khi action='snapshot', true để xóa bộ đệm sau khi xuất WAV" },
+                    "include_base64": { "type": "boolean", "description": "true để trả về dữ liệu WAV dạng base64 (<= 4 MiB)" }
+                },
+                "required": ["action"]
+            }),
+        ),
+        tool_def(
+            "zalo_call_capture_frame",
+            "Chụp khung hình video hiện tại từ cuộc gọi (remote hoặc local) và trả về ảnh PNG (MCP image block)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "enum": ["remote", "remote_1", "local"], "description": "Nguồn khung hình (mặc định 'remote')" },
+                    "save_to_disk": { "type": "boolean", "description": "true để lưu ảnh PNG vào thư mục tải xuống" },
+                    "file_name": { "type": "string", "description": "Tên tệp PNG khi save_to_disk=true" }
+                }
+            }),
+        ),
+        tool_def(
             "zalo_schedule_message",
             "Hẹn giờ gửi tin nhắn vào một thời điểm trong tương lai",
             json!({
@@ -675,6 +782,69 @@ async fn check_bound_thread_typed(
         .check_thread_bound_typed_with_hint(tool, got, is_group, hint)
 }
 
+async fn authorize_active_call_with_meta(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+) -> Result<Option<(i64, Option<String>, bool)>, String> {
+    if let Some(snap) = runtime.call_bridge.snapshot().await {
+        let tid = if snap.thread_id.is_empty() {
+            snap.partner_id.clone()
+        } else {
+            snap.thread_id.clone()
+        };
+        check_bound_thread_typed(runtime, tool, Some(&tid), snap.is_group).await?;
+        runtime.config.check_thread_allowed(&tid)?;
+        return Ok(Some((snap.call_id, Some(tid), snap.is_group)));
+    }
+    let cs_snap = runtime
+        .call_state
+        .read()
+        .map(|cs| (cs.call_id, cs.partner_id.clone(), cs.is_group))
+        .unwrap_or((None, None, false));
+    if let Some(ref pid) = cs_snap.1 {
+        check_bound_thread_typed(runtime, tool, Some(pid), cs_snap.2).await?;
+        runtime.config.check_thread_allowed(pid)?;
+    }
+    Ok(cs_snap.0.map(|cid| (cid, cs_snap.1, cs_snap.2)))
+}
+
+async fn authorize_active_call(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+) -> Result<Option<i64>, String> {
+    Ok(authorize_active_call_with_meta(runtime, tool)
+        .await?
+        .map(|(cid, _, _)| cid))
+}
+
+fn is_recording_meta_authorized_sync(
+    cfg: &super::config::McpConfig,
+    tool: &str,
+    bound_hint: Option<bool>,
+    thread_id: Option<&str>,
+    is_group: bool,
+) -> bool {
+    let restricted = cfg.bound_thread.is_some() || cfg.allowed_threads.is_some();
+    let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return !restricted;
+    };
+    cfg.check_thread_bound_typed_with_hint(tool, Some(tid), is_group, bound_hint)
+        .is_ok()
+        && cfg.check_thread_allowed(tid).is_ok()
+}
+
+async fn is_recording_meta_authorized(
+    runtime: &Arc<McpRuntime>,
+    tool: &str,
+    thread_id: Option<&str>,
+    is_group: bool,
+) -> bool {
+    let Ok(bound_hint) = runtime.resolve_bound_thread_is_group().await else {
+        return false;
+    };
+    is_recording_meta_authorized_sync(&runtime.config, tool, bound_hint, thread_id, is_group)
+}
+
 struct OutgoingMessagePersist<'a> {
     thread_id: &'a str,
     is_group: bool,
@@ -762,6 +932,15 @@ pub async fn execute_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -
             Box::pin(exec_file_media_tool(runtime, name, args)).await
         }
         "zalo_search_messages" => Box::pin(exec_search_tool(runtime, name, args)).await,
+        "zalo_call_start"
+        | "zalo_call_answer"
+        | "zalo_call_end"
+        | "zalo_call_status"
+        | "zalo_call_set_media"
+        | "zalo_call_list_devices"
+        | "zalo_call_send_audio"
+        | "zalo_call_record_audio"
+        | "zalo_call_capture_frame" => Box::pin(exec_call_tool(runtime, name, args)).await,
         "zalo_schedule_message"
         | "zalo_manage_scheduled"
         | "zalo_privacy"
@@ -835,6 +1014,9 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
                 Err(_) => (0, 0),
             };
 
+            let live_snap = runtime.call_bridge.snapshot().await;
+            let (call_state, live_snap, _, _) =
+                runtime.filtered_call_view_redacted_with_hint(live_snap, bound_hint);
             let allowed_threads_count = runtime.config.allowed_threads.as_ref().map(HashSet::len);
 
             ToolResult::ok_json(json!({
@@ -849,6 +1031,8 @@ async fn exec_session_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) 
                 "threads_in_db": thread_count,
                 "pending_scheduled": scheduled_count,
                 "latest_event_cursor": runtime.events.latest_cursor(),
+                "call_state": call_state,
+                "active_call_snapshot": live_snap,
                 "guardrails": {
                     "read_only": runtime.config.read_only,
                     "bound_thread": runtime.config.bound_thread,
@@ -3846,6 +4030,919 @@ async fn exec_automation_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Valu
                     }
                 }
                 other => ToolResult::err(format!("Unsupported action: {other}")),
+            }
+        }
+        _ => ToolResult::err(format!("Unknown tool: {name}")),
+    }
+}
+
+async fn exec_call_tool(runtime: &Arc<McpRuntime>, name: &str, args: &Value) -> ToolResult {
+    match name {
+        "zalo_call_start" => {
+            if let Err(e) = runtime.config.check_write_allowed("zalo_call_start") {
+                return ToolResult::err(e);
+            }
+            if runtime.config.single_request {
+                return ToolResult::err(
+                    "Không thể bắt đầu cuộc gọi ở chế độ single-request; hãy dùng MCP server hoặc REST liên tục",
+                );
+            }
+            let raw_partner = str_arg(args, "partner_id");
+            let is_group = resolve_is_group_arg(args, "is_group", raw_partner);
+            if let Err(e) =
+                check_bound_thread_typed(runtime, "zalo_call_start", raw_partner, is_group).await
+            {
+                return ToolResult::err(e);
+            }
+            let Some(partner_id) = raw_partner else {
+                return ToolResult::err("Thiếu tham số bắt buộc: partner_id");
+            };
+            if let Err(e) = runtime.config.check_thread_allowed(partner_id) {
+                return ToolResult::err(e);
+            }
+            let partner_name = str_arg(args, "partner_name").unwrap_or(partner_id);
+            let is_video = bool_arg(args, "is_video", false);
+            if let Err(e) = call::ensure_call_target_allowed(partner_id, partner_name, is_group) {
+                return ToolResult::err(e.to_string());
+            }
+            if !call::call_target_allowed(partner_id, partner_name, is_group) {
+                return ToolResult::err("Đối tượng cuộc gọi không hợp lệ");
+            }
+            if runtime.call_bridge.snapshot().await.is_some() {
+                return ToolResult::err("Đã có cuộc gọi khác đang hoạt động");
+            }
+            let dial_id = runtime.call_bridge.reserve_dial_id();
+            {
+                let mut cs = match runtime.call_state.write() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        runtime.call_bridge.release_reserved_dial_id(dial_id);
+                        return ToolResult::err("Lỗi đồng bộ trạng thái cuộc gọi");
+                    }
+                };
+                if cs.state != "free" || cs.call_id.is_some() || cs.pending_dial_id.is_some() {
+                    drop(cs);
+                    runtime.call_bridge.release_reserved_dial_id(dial_id);
+                    return ToolResult::err("Đã có cuộc gọi hoặc yêu cầu quay số đang xử lý");
+                }
+                cs.state = "calling".into();
+                cs.call_id = None;
+                cs.pending_dial_id = Some(dial_id);
+                cs.partner_id = Some(partner_id.to_string());
+                cs.partner_name = Some(partner_name.to_string());
+                cs.is_video = is_video;
+                cs.is_group = is_group;
+                cs.mic_on = true;
+                cs.cam_on = is_video;
+                cs.started_at_ms = Some(super::runtime::unix_now_ms());
+                cs.last_reject_code = None;
+                cs.last_reject_reason = None;
+            }
+            if let Some(va) = args.get("virtual_audio_only").and_then(Value::as_bool) {
+                media::set_virtual_audio_only(va);
+            }
+            let dial_id = match runtime
+                .call_bridge
+                .make_call_with_reserved_id(
+                    dial_id,
+                    partner_id,
+                    partner_name,
+                    None,
+                    is_video,
+                    is_group,
+                )
+                .await
+            {
+                Ok(id) => id,
+                Err(crate::call::MakeCallAckError::Rejected(msg)) => {
+                    runtime.call_bridge.release_reserved_dial_id(dial_id);
+                    if let Ok(mut cs) = runtime.call_state.write() {
+                        if cs.state == "calling"
+                            && cs.call_id.is_none()
+                            && cs.pending_dial_id == Some(dial_id)
+                            && cs.partner_id.as_deref() == Some(partner_id)
+                        {
+                            cs.state = "free".into();
+                            cs.pending_dial_id = None;
+                            cs.partner_id = None;
+                            cs.partner_name = None;
+                            cs.is_video = false;
+                            cs.is_group = false;
+                            cs.cam_on = false;
+                            cs.started_at_ms = None;
+                        }
+                    }
+                    return ToolResult::err(msg);
+                }
+                Err(crate::call::MakeCallAckError::TimedOut(msg)) => {
+                    let cancelled = runtime
+                        .call_bridge
+                        .cancel_dial_ack(dial_id)
+                        .await
+                        .unwrap_or(false);
+                    if cancelled {
+                        runtime.call_bridge.release_reserved_dial_id(dial_id);
+                        if let Ok(mut cs) = runtime.call_state.write() {
+                            if cs.state == "calling"
+                                && cs.call_id.is_none()
+                                && cs.pending_dial_id == Some(dial_id)
+                                && cs.partner_id.as_deref() == Some(partner_id)
+                            {
+                                cs.state = "free".into();
+                                cs.pending_dial_id = None;
+                                cs.partner_id = None;
+                                cs.partner_name = None;
+                                cs.is_video = false;
+                                cs.is_group = false;
+                                cs.cam_on = false;
+                                cs.started_at_ms = None;
+                            }
+                        }
+                    }
+                    return ToolResult::err(msg);
+                }
+            };
+            if let Ok(mut cs) = runtime.call_state.write() {
+                if cs.state == "calling"
+                    && cs.call_id.is_none()
+                    && cs.pending_dial_id == Some(dial_id)
+                    && cs.partner_id.as_deref() == Some(partner_id)
+                {
+                    cs.pending_dial_id = Some(dial_id);
+                }
+            }
+            if let Ok(mut frames) = runtime.video_frames.write() {
+                frames.clear();
+            }
+            ToolResult::ok_json(json!({
+                "ok": true,
+                "state": "calling",
+                "dial_id": dial_id,
+                "partner_id": partner_id,
+                "partner_name": partner_name,
+                "is_video": is_video,
+                "is_group": is_group,
+                "virtual_audio_only": media::is_virtual_audio_only(),
+            }))
+        }
+        "zalo_call_answer" => {
+            if let Err(e) = runtime.config.check_write_allowed("zalo_call_answer") {
+                return ToolResult::err(e);
+            }
+            let call_id = match authorize_active_call(runtime, "zalo_call_answer").await {
+                Ok(Some(cid)) => cid,
+                Ok(None) => return ToolResult::err("Không có cuộc gọi đến nào đang chờ trả lời"),
+                Err(e) => return ToolResult::err(e),
+            };
+            let Some(accept) = args.get("accept").and_then(Value::as_bool) else {
+                return ToolResult::err("Thiếu tham số bắt buộc: accept");
+            };
+            let cam_start_off = bool_arg(args, "cam_start_off", false);
+            if let Some(va) = args.get("virtual_audio_only").and_then(Value::as_bool) {
+                media::set_virtual_audio_only(va);
+            }
+            match runtime
+                .call_bridge
+                .answer_call_for_ack(call_id, accept, cam_start_off)
+                .await
+            {
+                Ok(call::AnswerCallOutcome::Completed) => ToolResult::ok_json(json!({
+                    "ok": true,
+                    "call_id": call_id,
+                    "accepted": accept,
+                    "cam_start_off": cam_start_off,
+                    "virtual_audio_only": media::is_virtual_audio_only(),
+                })),
+                Ok(call::AnswerCallOutcome::Pending(msg)) => ToolResult::ok_json(json!({
+                    "ok": true,
+                    "pending": true,
+                    "status": "pending",
+                    "call_id": call_id,
+                    "accepted": accept,
+                    "cam_start_off": cam_start_off,
+                    "virtual_audio_only": media::is_virtual_audio_only(),
+                    "message": msg,
+                })),
+                Err(e) => ToolResult::err(e),
+            }
+        }
+        "zalo_call_end" => {
+            if let Err(e) = runtime.config.check_write_allowed("zalo_call_end") {
+                return ToolResult::err(e);
+            }
+            let call_id_opt = match authorize_active_call(runtime, "zalo_call_end").await {
+                Ok(cid_opt) => cid_opt,
+                Err(e) => return ToolResult::err(e),
+            };
+            let pending_dial_id = runtime
+                .call_state
+                .read()
+                .ok()
+                .and_then(|cs| cs.pending_dial_id);
+            let ended_cid = if let Some(cid) = call_id_opt {
+                match runtime.call_bridge.end_call_for_ack(cid).await {
+                    Ok(true) => Some(cid),
+                    Ok(false) => {
+                        return ToolResult::err(format!(
+                            "Không tìm thấy cuộc gọi khớp call_id={cid} để kết thúc"
+                        ));
+                    }
+                    Err(e) => return ToolResult::err(e),
+                }
+            } else if let Some(dial_id) = pending_dial_id {
+                match runtime.call_bridge.cancel_dial_ack(dial_id).await {
+                    Ok(true) => None,
+                    Ok(false) => match authorize_active_call(runtime, "zalo_call_end").await {
+                        Ok(Some(cid)) => match runtime.call_bridge.end_call_for_ack(cid).await {
+                            Ok(true) => Some(cid),
+                            Ok(false) => {
+                                return ToolResult::err(
+                                    "Không thể hủy quay số hoặc kết thúc cuộc gọi hiện tại",
+                                );
+                            }
+                            Err(e) => return ToolResult::err(e),
+                        },
+                        Ok(None) => {
+                            return ToolResult::err(format!(
+                                "Không tìm thấy phiên quay số dial_id={dial_id} đang chờ để hủy"
+                            ));
+                        }
+                        Err(e) => return ToolResult::err(e),
+                    },
+                    Err(e) => return ToolResult::err(e),
+                }
+            } else {
+                return ToolResult::err("Không có cuộc gọi hoặc phiên quay số nào đang hoạt động");
+            };
+            if let Ok(mut frames) = runtime.video_frames.write() {
+                if let Some(cid) = ended_cid {
+                    frames.retain(|_, f| f.call_id != Some(cid));
+                } else {
+                    frames.clear();
+                }
+            }
+            if let Ok(mut cs) = runtime.call_state.write() {
+                if (ended_cid.is_some() && cs.call_id == ended_cid)
+                    || (ended_cid.is_none() && cs.pending_dial_id == pending_dial_id)
+                {
+                    cs.state = "free".into();
+                    cs.call_id = None;
+                    cs.pending_dial_id = None;
+                    cs.partner_id = None;
+                    cs.partner_name = None;
+                    cs.is_video = false;
+                    cs.is_group = false;
+                    cs.cam_on = false;
+                    cs.started_at_ms = None;
+                }
+            }
+            ToolResult::ok_json(json!({ "ok": true, "state": "free" }))
+        }
+        "zalo_call_status" => {
+            let bound_hint = if runtime.config.bound_thread.is_some() {
+                match runtime.resolve_bound_thread_is_group().await {
+                    Ok(h) => h,
+                    Err(e) => return ToolResult::err(e),
+                }
+            } else {
+                None
+            };
+            let live = runtime.call_bridge.snapshot().await;
+            let (state, live, frame_keys, call_redacted) =
+                runtime.filtered_call_view_redacted_with_hint(live, bound_hint);
+            let active_cid = live.as_ref().map(|s| s.call_id).or(state.call_id);
+            let (rec_active, rec_ms) = media::call_audio_recording_status_for_call(active_cid);
+            let export_summary = media::failed_rx_export_summary();
+            let mut failed_exports = Vec::new();
+            for item in &export_summary.retained {
+                if is_recording_meta_authorized(
+                    runtime,
+                    "zalo_call_status",
+                    item.thread_id.as_deref(),
+                    item.is_group,
+                )
+                .await
+                {
+                    failed_exports.push(json!({
+                        "call_id": item.call_id,
+                        "thread_id": item.thread_id,
+                        "is_group": item.is_group,
+                        "duration_ms": item.duration_ms,
+                    }));
+                }
+            }
+            let mut evicted_failed_exports = Vec::new();
+            for item in &export_summary.evicted {
+                if is_recording_meta_authorized(
+                    runtime,
+                    "zalo_call_status",
+                    item.thread_id.as_deref(),
+                    item.is_group,
+                )
+                .await
+                {
+                    evicted_failed_exports.push(json!({
+                        "call_id": item.call_id,
+                        "thread_id": item.thread_id,
+                        "is_group": item.is_group,
+                    }));
+                }
+            }
+            let restricted =
+                runtime.config.bound_thread.is_some() || runtime.config.allowed_threads.is_some();
+            let mut audio_json = json!({
+                "mic_level_permille": media::mic_level_permille(),
+                "mic_gain_percent": media::mic_gain_percent(),
+                "is_remote_speaking": if call_redacted { false } else { media::is_remote_speaking() },
+                "tx_queue_ms": if call_redacted { 0 } else { media::call_audio_queue_ms() },
+                "rx_recording": rec_active,
+                "rx_recorded_ms": rec_ms,
+                "virtual_audio_only": media::is_virtual_audio_only(),
+                "failed_exports": failed_exports,
+                "evicted_failed_exports": evicted_failed_exports,
+            });
+            if !restricted {
+                audio_json["global_failed_exports_ms"] = json!(export_summary.total_retained_ms);
+            }
+            ToolResult::ok_json(json!({
+                "ok": true,
+                "call_state": state,
+                "active_call": live,
+                "audio": audio_json,
+                "video": {
+                    "ffmpeg_available": media::is_ffmpeg_available(),
+                    "virtual_video_source": media::virtual_video_source(),
+                    "available_frames": frame_keys,
+                }
+            }))
+        }
+        "zalo_call_set_media" => {
+            if let Err(e) = runtime.config.check_write_allowed("zalo_call_set_media") {
+                return ToolResult::err(e);
+            }
+            let authorized_cid = match authorize_active_call(runtime, "zalo_call_set_media").await {
+                Ok(cid_opt) => cid_opt,
+                Err(e) => return ToolResult::err(e),
+            };
+            let has_media_toggle =
+                args.get("is_on_mic").is_some() || args.get("is_on_cam").is_some();
+            let toggle_cid = if has_media_toggle {
+                match authorized_cid {
+                    Some(cid) => Some(cid),
+                    None => {
+                        return ToolResult::err(
+                            "Không có cuộc gọi đang hoạt động (call_id) để điều chỉnh mic/camera",
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(gain) = args.get("mic_gain_percent").and_then(Value::as_u64) {
+                media::set_mic_gain_percent(gain as u32);
+            }
+            if let Some(mic_dev) = args.get("mic_device").and_then(Value::as_str) {
+                media::set_selected_mic_device(mic_dev);
+            }
+            if let Some(cam_dev) = args.get("camera_device").and_then(Value::as_str) {
+                media::set_selected_camera_device(cam_dev);
+            }
+            if let Some(va) = args.get("virtual_audio_only").and_then(Value::as_bool) {
+                media::set_virtual_audio_only(va);
+            }
+            if let Some(vv) = args.get("virtual_video_path").and_then(Value::as_str) {
+                let trimmed = vv.trim();
+                if trimmed.is_empty() {
+                    media::set_virtual_video_source(None);
+                } else {
+                    match runtime.config.validate_upload_path(trimmed) {
+                        Ok(canon) => {
+                            let s_path = canon.display().to_string();
+                            media::set_virtual_video_source(Some(&s_path));
+                        }
+                        Err(e) => return ToolResult::err(e),
+                    }
+                }
+            }
+            let (is_on_mic, is_on_cam) = if let Some(cid) = toggle_cid {
+                let req_mic = args.get("is_on_mic").and_then(Value::as_bool);
+                let req_cam = args.get("is_on_cam").and_then(Value::as_bool);
+                match runtime
+                    .call_bridge
+                    .set_media_state_for_ack(Some(cid), req_mic, req_cam)
+                    .await
+                {
+                    Ok(Some((eff_mic, eff_cam))) => {
+                        runtime.record_acked_media_state(cid, eff_mic, eff_cam);
+                        (eff_mic, eff_cam)
+                    }
+                    Ok(None) => {
+                        return ToolResult::err(format!(
+                            "Cuộc gọi call_id={cid} không còn khớp cuộc gọi đang hoạt động"
+                        ));
+                    }
+                    Err(e) => return ToolResult::err(e),
+                }
+            } else {
+                match runtime.call_state.read() {
+                    Ok(cs) => (cs.mic_on, cs.cam_on),
+                    Err(_) => return ToolResult::err("Lỗi đồng bộ trạng thái media"),
+                }
+            };
+            ToolResult::ok_json(json!({
+                "ok": true,
+                "is_on_mic": is_on_mic,
+                "is_on_cam": is_on_cam,
+                "mic_gain_percent": media::mic_gain_percent(),
+                "selected_mic_device": media::selected_mic_device(),
+                "selected_camera_device": media::selected_camera_device(),
+                "virtual_audio_only": media::is_virtual_audio_only(),
+                "virtual_video_source": media::virtual_video_source(),
+            }))
+        }
+        "zalo_call_list_devices" => {
+            let refresh = bool_arg(args, "refresh", false);
+            let (mics, cams, cpal_in, cpal_out, ffmpeg_ok) =
+                tokio::task::spawn_blocking(move || {
+                    let (mics, cams) = media::list_media_devices(refresh);
+                    let cpal_in = audio::list_input_devices().unwrap_or_default();
+                    let cpal_out = audio::list_output_devices().unwrap_or_default();
+                    let ffmpeg_ok = media::is_ffmpeg_available();
+                    (mics, cams, cpal_in, cpal_out, ffmpeg_ok)
+                })
+                .await
+                .unwrap_or_default();
+            ToolResult::ok_json(json!({
+                "ok": true,
+                "microphones": mics,
+                "cameras": cams,
+                "cpal_inputs": cpal_in,
+                "cpal_outputs": cpal_out,
+                "ffmpeg_available": ffmpeg_ok,
+            }))
+        }
+        "zalo_call_send_audio" => {
+            if let Err(e) = runtime.config.check_write_allowed("zalo_call_send_audio") {
+                return ToolResult::err(e);
+            }
+            let authorized_cid = match authorize_active_call(runtime, "zalo_call_send_audio").await
+            {
+                Ok(Some(cid)) => cid,
+                Ok(None) => {
+                    return ToolResult::err("Không có cuộc gọi nào đang hoạt động để phát âm thanh")
+                }
+                Err(e) => return ToolResult::err(e),
+            };
+            let Some(action) = str_arg(args, "action") else {
+                return ToolResult::err("Thiếu tham số bắt buộc: action");
+            };
+            match action {
+                "clear" => {
+                    if let Err(e) = media::clear_call_audio_queue_for_call(authorized_cid) {
+                        return ToolResult::err(e.to_string());
+                    }
+                    ToolResult::ok_json(json!({
+                        "ok": true,
+                        "action": "clear",
+                        "tx_queue_ms": 0,
+                    }))
+                }
+                "play" => {
+                    if let Some(raw_path) = str_arg(args, "file_path") {
+                        let valid_path = match runtime.config.validate_upload_path(raw_path) {
+                            Ok(p) => p,
+                            Err(e) => return ToolResult::err(e),
+                        };
+                        let res = tokio::task::spawn_blocking(move || {
+                            media::enqueue_call_audio_file_for_call(authorized_cid, &valid_path)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(ms)) => ToolResult::ok_json(json!({
+                                "ok": true,
+                                "enqueued_ms": ms,
+                                "tx_queue_ms": media::call_audio_queue_ms(),
+                            })),
+                            Ok(Err(e)) => ToolResult::err(e.to_string()),
+                            Err(e) => ToolResult::err(format!("Lỗi nạp âm thanh: {e}")),
+                        }
+                    } else if let Some(b64) = str_arg(args, "audio_base64") {
+                        let decoded = match B64.decode(b64.trim()) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return ToolResult::err(format!("audio_base64 không hợp lệ: {e}"))
+                            }
+                        };
+                        if decoded.len() as u64 > runtime.config.max_upload_bytes {
+                            return ToolResult::err("Dữ liệu âm thanh base64 vượt quá giới hạn");
+                        }
+                        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+                            let pcm = if decoded.len() >= 12
+                                && &decoded[0..4] == b"RIFF"
+                                && &decoded[8..12] == b"WAVE"
+                            {
+                                media::decode_wav_bytes_to_pcm_16k(&decoded)?
+                            } else {
+                                let nonce = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0);
+                                let tmp = std::env::temp_dir().join(format!(
+                                    "ctdozlite-mcp-aud-{}-{nonce}.bin",
+                                    std::process::id()
+                                ));
+                                data_dir::write_private_atomic(&tmp, &decoded)?;
+                                let out = media::decode_audio_file_to_pcm_16k(&tmp);
+                                let _ = std::fs::remove_file(&tmp);
+                                out?
+                            };
+                            let accepted =
+                                media::enqueue_call_audio_pcm_for_call(authorized_cid, &pcm)?;
+                            Ok((accepted as u64 * 1000) / 16_000)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(ms)) => ToolResult::ok_json(json!({
+                                "ok": true,
+                                "enqueued_ms": ms,
+                                "tx_queue_ms": media::call_audio_queue_ms(),
+                            })),
+                            Ok(Err(e)) => ToolResult::err(e.to_string()),
+                            Err(e) => ToolResult::err(format!("Lỗi giải mã âm thanh base64: {e}")),
+                        }
+                    } else {
+                        ToolResult::err(
+                            "Cần cung cấp file_path hoặc audio_base64 khi action='play'",
+                        )
+                    }
+                }
+                other => ToolResult::err(format!("Hành động âm thanh không hỗ trợ: {other}")),
+            }
+        }
+        "zalo_call_record_audio" => {
+            let Some(action) = str_arg(args, "action") else {
+                return ToolResult::err("Thiếu tham số bắt buộc: action");
+            };
+            match action {
+                "status" => {
+                    let active_cid =
+                        match authorize_active_call_with_meta(runtime, "zalo_call_record_audio")
+                            .await
+                        {
+                            Ok(meta) => meta.map(|(cid, _, _)| cid),
+                            Err(e) => return ToolResult::err(e),
+                        };
+                    let (active, ms) = media::call_audio_recording_status_for_call(active_cid);
+                    let export_summary = media::failed_rx_export_summary();
+                    let mut failed_exports = Vec::new();
+                    for item in &export_summary.retained {
+                        if is_recording_meta_authorized(
+                            runtime,
+                            "zalo_call_record_audio",
+                            item.thread_id.as_deref(),
+                            item.is_group,
+                        )
+                        .await
+                        {
+                            failed_exports.push(json!({
+                                "call_id": item.call_id,
+                                "thread_id": item.thread_id,
+                                "is_group": item.is_group,
+                                "duration_ms": item.duration_ms,
+                            }));
+                        }
+                    }
+                    let mut evicted_failed_exports = Vec::new();
+                    for item in &export_summary.evicted {
+                        if is_recording_meta_authorized(
+                            runtime,
+                            "zalo_call_record_audio",
+                            item.thread_id.as_deref(),
+                            item.is_group,
+                        )
+                        .await
+                        {
+                            evicted_failed_exports.push(json!({
+                                "call_id": item.call_id,
+                                "thread_id": item.thread_id,
+                                "is_group": item.is_group,
+                            }));
+                        }
+                    }
+                    let restricted = runtime.config.bound_thread.is_some()
+                        || runtime.config.allowed_threads.is_some();
+                    let mut resp = json!({
+                        "ok": true,
+                        "recording": active,
+                        "duration_ms": ms,
+                        "failed_exports": failed_exports,
+                        "evicted_failed_exports": evicted_failed_exports,
+                    });
+                    if !restricted {
+                        resp["global_failed_exports_ms"] = json!(export_summary.total_retained_ms);
+                    }
+                    ToolResult::ok_json(resp)
+                }
+                "start" => {
+                    if let Err(e) = runtime
+                        .config
+                        .check_write_allowed("zalo_call_record_audio:start")
+                    {
+                        return ToolResult::err(e);
+                    }
+                    let (cid, tid, is_group) =
+                        match authorize_active_call_with_meta(runtime, "zalo_call_record_audio")
+                            .await
+                        {
+                            Ok(Some(meta)) => meta,
+                            Ok(None) => {
+                                return ToolResult::err(
+                                    "Không có cuộc gọi được phép đang hoạt động để ghi âm",
+                                );
+                            }
+                            Err(e) => return ToolResult::err(e),
+                        };
+                    if let Err(e) = media::start_call_audio_recording_for_call(cid, tid, is_group) {
+                        return ToolResult::err(e.to_string());
+                    }
+                    ToolResult::ok_json(json!({
+                        "ok": true,
+                        "call_id": cid,
+                        "recording": true,
+                        "duration_ms": 0,
+                    }))
+                }
+                "snapshot" | "stop" => {
+                    if let Err(e) = runtime
+                        .config
+                        .check_write_allowed("zalo_call_record_audio:save")
+                    {
+                        return ToolResult::err(e);
+                    }
+                    let meta =
+                        match authorize_active_call_with_meta(runtime, "zalo_call_record_audio")
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(e) => return ToolResult::err(e),
+                        };
+                    if meta.is_none()
+                        && (runtime.config.bound_thread.is_some()
+                            || runtime.config.allowed_threads.is_some())
+                    {
+                        return ToolResult::err(
+                            "Không có cuộc gọi được phép đang hoạt động để ghi âm trong phạm vi hiện tại",
+                        );
+                    }
+                    let (expected_cid, tid, is_group) = match meta {
+                        Some((cid, tid, is_group)) => (Some(cid), tid, is_group),
+                        None => (None, None, false),
+                    };
+                    let default_name = format!("call_recording_{}.wav", login::unix_now());
+                    let fname = str_arg(args, "file_name")
+                        .unwrap_or(&default_name)
+                        .to_string();
+                    let clear = bool_arg(args, "clear", false);
+                    let include_b64 = bool_arg(args, "include_base64", false);
+                    let is_stop = action == "stop";
+                    let cfg = Arc::clone(&runtime.config);
+
+                    let res = tokio::task::spawn_blocking(
+                        move || -> Result<(media::RecordedAudioInfo, Option<String>), String> {
+                            let (dest, mut file) = cfg.create_unique_download_file(&fname)?;
+                            let info =
+                                match media::write_call_audio_recording_to_file_for_call_with_meta(
+                                    expected_cid,
+                                    tid,
+                                    is_group,
+                                    &mut file,
+                                    &dest,
+                                    clear,
+                                    is_stop,
+                                ) {
+                                    Ok(info) => info,
+                                    Err(e) => {
+                                        drop(file);
+                                        let _ = std::fs::remove_file(&dest);
+                                        return Err(e.to_string());
+                                    }
+                                };
+                            let b64 = if include_b64 && info.bytes <= 4 * 1024 * 1024 {
+                                std::fs::read(&dest).ok().map(|b| B64.encode(b))
+                            } else {
+                                None
+                            };
+                            Ok((info, b64))
+                        },
+                    )
+                    .await;
+
+                    match res {
+                        Ok(Ok((info, b64_opt))) => {
+                            let mut payload = json!({
+                                "ok": true,
+                                "action": action,
+                                "recording": !is_stop && media::call_audio_recording_status_for_call(expected_cid).0,
+                                "file": info,
+                            });
+                            if let Some(b64) = b64_opt {
+                                payload["audio_base64"] = json!(b64);
+                            }
+                            ToolResult::ok_json(payload)
+                        }
+                        Ok(Err(e)) => ToolResult::err(e),
+                        Err(e) => ToolResult::err(format!("Lỗi lưu tệp ghi âm: {e}")),
+                    }
+                }
+                "retry" => {
+                    if let Err(e) = runtime
+                        .config
+                        .check_write_allowed("zalo_call_record_audio:retry")
+                    {
+                        return ToolResult::err(e);
+                    }
+                    let req_cid = i64_arg(args, "call_id");
+                    let bound_hint = match runtime.resolve_bound_thread_is_group().await {
+                        Ok(hint) => hint,
+                        Err(e) => return ToolResult::err(e),
+                    };
+                    let default_name = match req_cid {
+                        Some(cid) => {
+                            format!("call_recording_{cid}_{}.wav", login::unix_now())
+                        }
+                        None => format!("call_recording_retry_{}.wav", login::unix_now()),
+                    };
+                    let fname = str_arg(args, "file_name")
+                        .unwrap_or(&default_name)
+                        .to_string();
+                    let include_b64 = bool_arg(args, "include_base64", false);
+                    let cfg = Arc::clone(&runtime.config);
+
+                    let res = tokio::task::spawn_blocking(
+                        move || -> Result<(media::RecordedAudioInfo, Option<i64>, Option<String>), String> {
+                            let (dest, mut file) = cfg.create_unique_download_file(&fname)?;
+                            let cfg_auth = Arc::clone(&cfg);
+                            let (info, exported_cid) =
+                                match media::retry_failed_call_audio_export_to_file_checked(
+                                    req_cid,
+                                    &mut file,
+                                    &dest,
+                                    |tid_opt, is_grp| {
+                                        is_recording_meta_authorized_sync(
+                                            &cfg_auth,
+                                            "zalo_call_record_audio:retry",
+                                            bound_hint,
+                                            tid_opt,
+                                            is_grp,
+                                        )
+                                    },
+                                ) {
+                                    Ok(res) => res,
+                                    Err(e) => {
+                                        drop(file);
+                                        let _ = std::fs::remove_file(&dest);
+                                        return Err(e.to_string());
+                                    }
+                                };
+                            let b64 = if include_b64 && info.bytes <= 4 * 1024 * 1024 {
+                                std::fs::read(&dest).ok().map(|b| B64.encode(b))
+                            } else {
+                                None
+                            };
+                            Ok((info, exported_cid, b64))
+                        },
+                    )
+                    .await;
+
+                    match res {
+                        Ok(Ok((info, exported_cid, b64_opt))) => {
+                            let mut payload = json!({
+                                "ok": true,
+                                "action": "retry",
+                                "call_id": exported_cid,
+                                "recording": media::call_audio_recording_status_for_call(exported_cid).0,
+                                "file": info,
+                            });
+                            if let Some(b64) = b64_opt {
+                                payload["audio_base64"] = json!(b64);
+                            }
+                            ToolResult::ok_json(payload)
+                        }
+                        Ok(Err(e)) => ToolResult::err(e),
+                        Err(e) => ToolResult::err(format!("Lỗi xuất lại tệp ghi âm: {e}")),
+                    }
+                }
+                other => ToolResult::err(format!("Hành động ghi âm không hỗ trợ: {other}")),
+            }
+        }
+        "zalo_call_capture_frame" => {
+            let save_to_disk = bool_arg(args, "save_to_disk", false);
+            if save_to_disk {
+                if let Err(e) = runtime
+                    .config
+                    .check_write_allowed("zalo_call_capture_frame")
+                {
+                    return ToolResult::err(e);
+                }
+            }
+            let expected_cid = match authorize_active_call(runtime, "zalo_call_capture_frame").await
+            {
+                Ok(Some(cid)) => cid,
+                Ok(None) => {
+                    return ToolResult::err(
+                        "Không có cuộc gọi nào đang hoạt động để chụp khung hình",
+                    )
+                }
+                Err(e) => return ToolResult::err(e),
+            };
+            let source = str_arg(args, "source").unwrap_or("remote");
+            let frame_key = match source {
+                "remote" => "call_remote_video",
+                "remote_1" => "call_remote_video_1",
+                "local" => "call_local_video",
+                other => return ToolResult::err(format!("Nguồn video không hợp lệ: {other}")),
+            };
+            let allowed_cids: Vec<i64> = match runtime.call_bridge.snapshot().await {
+                Some(live) if live.call_id == expected_cid && !live.leg_call_ids.is_empty() => {
+                    let mut cids = live.leg_call_ids;
+                    if !cids.contains(&expected_cid) {
+                        cids.push(expected_cid);
+                    }
+                    cids
+                }
+                _ => vec![expected_cid],
+            };
+            let started_ms = runtime
+                .call_state
+                .read()
+                .ok()
+                .and_then(|cs| cs.started_at_ms);
+            let frame_opt = runtime
+                .video_frames
+                .read()
+                .ok()
+                .and_then(|m| m.get(frame_key).cloned())
+                .filter(|f| {
+                    f.call_id.is_some_and(|cid| allowed_cids.contains(&cid))
+                        && started_ms.is_none_or(|start| f.captured_at_ms >= start)
+                });
+            let Some(frame) = frame_opt else {
+                return ToolResult::err(format!(
+                    "Chưa có khung hình video nào cho '{source}' (ffmpeg_available={})",
+                    media::is_ffmpeg_available()
+                ));
+            };
+            let default_name = format!("{frame_key}_{}.png", frame.captured_at_unix);
+            let fname = str_arg(args, "file_name")
+                .unwrap_or(&default_name)
+                .to_string();
+            let cfg = Arc::clone(&runtime.config);
+
+            let width = frame.width;
+            let height = frame.height;
+            let captured_at = frame.captured_at_unix;
+            let frame_cid = frame.call_id.unwrap_or(expected_cid);
+            let encode_res = tokio::task::spawn_blocking(
+                move || -> Result<(String, Option<String>, usize), String> {
+                    let mut png_bytes = Vec::new();
+                    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+                    encoder
+                        .write_image(
+                            &frame.rgba,
+                            frame.width as u32,
+                            frame.height as u32,
+                            image::ExtendedColorType::Rgba8,
+                        )
+                        .map_err(|e| format!("Lỗi nén PNG: {e}"))?;
+                    let saved = if save_to_disk {
+                        let dest = cfg.write_unique_download_bytes(&fname, &png_bytes)?;
+                        Some(dest.display().to_string())
+                    } else {
+                        None
+                    };
+                    let len = png_bytes.len();
+                    Ok((B64.encode(png_bytes), saved, len))
+                },
+            )
+            .await;
+
+            match encode_res {
+                Ok(Ok((b64, saved_path, bytes_len))) => ToolResult::ok_with_image(
+                    json!({
+                        "ok": true,
+                        "call_id": frame_cid,
+                        "source": source,
+                        "width": width,
+                        "height": height,
+                        "captured_at_unix": captured_at,
+                        "bytes": bytes_len,
+                        "saved_path": saved_path,
+                    }),
+                    b64,
+                    "image/png",
+                ),
+                Ok(Err(e)) => ToolResult::err(e),
+                Err(e) => ToolResult::err(format!("Lỗi xử lý khung hình: {e}")),
             }
         }
         _ => ToolResult::err(format!("Unknown tool: {name}")),

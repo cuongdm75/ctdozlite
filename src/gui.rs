@@ -1746,22 +1746,159 @@ impl QuoteJump {
 /// Bubbles rendered per step in the chat view; "Tải thêm tin nhắn cũ" adds another step.
 const CHAT_RENDER_STEP: usize = 150;
 
+/// Coalesced per-stream video slot preserving pending clear invalidations independently of newer frames.
+#[derive(Default)]
+pub struct HeadlessFrameSlot {
+    pub pending_clear: Option<Option<i64>>,
+    pub latest_frame: Option<(Option<i64>, egui::ColorImage)>,
+}
+
+/// Coalesced per-stream decoded call video frames and pending stream clears for headless consumers.
+pub type HeadlessFrameMap = std::sync::Arc<std::sync::Mutex<HashMap<String, HeadlessFrameSlot>>>;
+
+/// Headless control event tagged with its originating `(call_id, thread_id)`.
+pub type HeadlessCtrlTx = Sender<(GuiEvent, Option<i64>, Option<String>)>;
+
 /// Worker → GUI channel that wakes the UI on every send. The GUI no longer repaints on a
 /// 1.2 s timer, so an event sent without a repaint would sit unseen until the next mouse move.
 #[derive(Clone)]
 pub struct GuiTx {
     tx: Sender<GuiEvent>,
     ctx: egui::Context,
+    call_id: Option<i64>,
+    thread_id: Option<String>,
+    headless_ctrl_tx: Option<HeadlessCtrlTx>,
+    headless_frames: Option<HeadlessFrameMap>,
+    headless_frame_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl GuiTx {
     pub fn new(tx: Sender<GuiEvent>, ctx: egui::Context) -> Self {
-        Self { tx, ctx }
+        Self {
+            tx,
+            ctx,
+            call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: None,
+            headless_frames: None,
+            headless_frame_notify: None,
+        }
+    }
+
+    /// Create a headless `GuiTx` backed by a detached egui context for background/MCP workers.
+    pub fn headless(tx: Sender<GuiEvent>) -> Self {
+        Self {
+            tx,
+            ctx: egui::Context::default(),
+            call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: None,
+            headless_frames: None,
+            headless_frame_notify: None,
+        }
+    }
+
+    /// Create a headless `GuiTx` that coalesces decoded `call_*` video frames and invalidations
+    /// into `frames` while forwarding ordered control events with `(call_id, thread_id)` metadata.
+    pub fn headless_with_meta_and_frames(
+        ctrl_tx: HeadlessCtrlTx,
+        frames: HeadlessFrameMap,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        let (dummy_tx, _) = std::sync::mpsc::channel();
+        Self {
+            tx: dummy_tx,
+            ctx: egui::Context::default(),
+            call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: Some(ctrl_tx),
+            headless_frames: Some(frames),
+            headless_frame_notify: Some(notify),
+        }
+    }
+
+    /// Create a headless `GuiTx` that coalesces decoded `call_*` video frames into `frames`
+    /// rather than enqueueing them onto `tx`.
+    pub fn headless_with_frames(
+        tx: Sender<GuiEvent>,
+        frames: HeadlessFrameMap,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            tx,
+            ctx: egui::Context::default(),
+            call_id: None,
+            thread_id: None,
+            headless_ctrl_tx: None,
+            headless_frames: Some(frames),
+            headless_frame_notify: Some(notify),
+        }
+    }
+
+    /// Attach a `call_id` tag to forwarded events/frames on a cloned `GuiTx`.
+    pub fn with_call_id(&self, call_id: i64) -> Self {
+        let mut cloned = self.clone();
+        cloned.call_id = Some(call_id);
+        cloned
+    }
+
+    /// Attach explicit `(call_id, thread_id)` ownership tags to a cloned `GuiTx`.
+    pub fn with_call_meta(&self, call_id: Option<i64>, thread_id: Option<String>) -> Self {
+        let mut cloned = self.clone();
+        if let Some(cid) = call_id {
+            cloned.call_id = Some(cid);
+        }
+        if thread_id.is_some() {
+            cloned.thread_id = thread_id;
+        }
+        cloned
     }
 
     /// Same contract as `Sender::send` (callers already `let _ =` it), plus the wake-up.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, ev: GuiEvent) -> Result<(), std::sync::mpsc::SendError<GuiEvent>> {
+        if let (Some(frames), Some(notify)) = (&self.headless_frames, &self.headless_frame_notify) {
+            match ev {
+                GuiEvent::StickerImageReady { key, image } if key.starts_with("call_") => {
+                    if let Ok(mut guard) = frames.lock() {
+                        let slot = guard.entry(key).or_default();
+                        slot.latest_frame = Some((self.call_id, image));
+                    }
+                    notify.notify_one();
+                    return Ok(());
+                }
+                GuiEvent::StickerImageFailed { key, .. } if key.starts_with("call_") => {
+                    if let Ok(mut guard) = frames.lock() {
+                        let slot = guard.entry(key).or_default();
+                        slot.latest_frame = None;
+                        match (slot.pending_clear, self.call_id) {
+                            (Some(None), _) => {}
+                            (Some(Some(prev)), Some(cur)) if prev != cur => {
+                                slot.pending_clear = Some(None);
+                            }
+                            _ => {
+                                slot.pending_clear = Some(self.call_id);
+                            }
+                        }
+                    }
+                    notify.notify_one();
+                    return Ok(());
+                }
+                other => {
+                    if let Some(ref ctrl_tx) = self.headless_ctrl_tx {
+                        let _ = ctrl_tx.send((other, self.call_id, self.thread_id.clone()));
+                        return Ok(());
+                    }
+                    let res = self.tx.send(other);
+                    self.ctx.request_repaint();
+                    return res;
+                }
+            }
+        }
+        if let Some(ref ctrl_tx) = self.headless_ctrl_tx {
+            let _ = ctrl_tx.send((ev, self.call_id, self.thread_id.clone()));
+            return Ok(());
+        }
         let res = self.tx.send(ev);
         self.ctx.request_repaint();
         res
@@ -2865,10 +3002,7 @@ impl ZaloGuiApp {
         }
 
         app.publish_known_threads();
-        let gui_tx = GuiTx {
-            tx,
-            ctx: cc.egui_ctx.clone(),
-        };
+        let gui_tx = GuiTx::new(tx, cc.egui_ctx.clone());
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
         spawn_session_worker(

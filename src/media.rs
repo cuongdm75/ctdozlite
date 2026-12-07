@@ -4,20 +4,23 @@
 //! decodes Opus, plays to speaker. Simple blocking loop with 20 ms frames.
 //! No jitter buffer / resampling / echo cancellation yet.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Channels as OpusChannels, Decoder, Encoder};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 16000;
 const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
+const MAX_TX_INJECT_SAMPLES: usize = (SAMPLE_RATE as usize) * 600;
+const MAX_RX_RECORD_SAMPLES: usize = (SAMPLE_RATE as usize) * 300;
 
 static SELECTED_MIC_DEVICE: Mutex<String> = Mutex::new(String::new());
 static SELECTED_CAMERA_DEVICE: Mutex<String> = Mutex::new(String::new());
@@ -26,8 +29,1833 @@ static DEVICES_SCANNING: AtomicBool = AtomicBool::new(false);
 static SHARED_CAM_H264: Mutex<(u64, Vec<u8>, Vec<u8>)> = Mutex::new((0, Vec::new(), Vec::new()));
 static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static REMOTE_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VIRTUAL_AUDIO_ONLY: AtomicBool = AtomicBool::new(false);
+static VIRTUAL_VIDEO_SOURCE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static TX_INJECT_TIMELINE: OnceLock<Mutex<TxInjectTimeline>> = OnceLock::new();
+static RX_AUDIO_TAP: OnceLock<Mutex<RxAudioTap>> = OnceLock::new();
+static RX_EXPORT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MEDIA_OWNER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MEDIA_CALL_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum total samples retained across all calls in `failed_exports` (5 minutes @ 16 kHz mono).
+pub const MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES: usize = MAX_RX_RECORD_SAMPLES;
+
+#[derive(Default)]
+struct TxInjectTimeline {
+    call_id: Option<i64>,
+    generation: u64,
+    base_offset: u64,
+    samples: VecDeque<f32>,
+    readers: HashMap<u64, (u64, Option<u64>)>,
+    next_reader_id: u64,
+}
+
+impl TxInjectTimeline {
+    fn compact(&mut self) {
+        let Some(min_cursor) = self
+            .readers
+            .values()
+            .filter(|(_, req_gen)| req_gen.is_none_or(|g| g == self.generation))
+            .map(|(cursor, _)| *cursor)
+            .min()
+        else {
+            return;
+        };
+        let drain_n = min_cursor
+            .saturating_sub(self.base_offset)
+            .min(self.samples.len() as u64) as usize;
+        if drain_n > 0 {
+            self.samples.drain(..drain_n);
+            self.base_offset += drain_n as u64;
+        }
+    }
+}
+
+struct TxInjectReaderGuard {
+    id: u64,
+}
+
+impl TxInjectReaderGuard {
+    fn new() -> Self {
+        Self::new_for_gen(None)
+    }
+
+    fn new_for_gen(required_gen: Option<u64>) -> Self {
+        let mut id = 0_u64;
+        if let Ok(mut tl) = tx_inject_timeline().lock() {
+            tl.next_reader_id = tl.next_reader_id.saturating_add(1).max(1);
+            id = tl.next_reader_id;
+            let start_pos = if required_gen.is_some_and(|g| g != tl.generation) {
+                0
+            } else {
+                tl.base_offset
+            };
+            tl.readers.insert(id, (start_pos, required_gen));
+        }
+        Self { id }
+    }
+}
+
+impl Drop for TxInjectReaderGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tl) = tx_inject_timeline().lock() {
+            tl.readers.remove(&self.id);
+            tl.compact();
+        }
+    }
+}
+
+/// Public handle representing an active outgoing audio consumer registered on the TX timeline.
+/// Dropping the handle unregisters the reader and compacts consumed samples.
+pub struct TxInjectReader(TxInjectReaderGuard);
+
+impl TxInjectReader {
+    /// Pull up to `count` injected 16 kHz mono PCM samples for this active media stream reader.
+    pub fn read_frame(&mut self, count: usize) -> Vec<f32> {
+        read_tx_inject_frame(self.0.id, count)
+    }
+}
+
+/// Register a reader on the outgoing call audio timeline for driving/testing media consumption.
+pub fn register_tx_inject_reader() -> TxInjectReader {
+    TxInjectReader(TxInjectReaderGuard::new())
+}
+
+/// Register a generation-scoped reader on the outgoing call audio timeline so stale media loops
+/// stop draining or blocking compaction after a call owner replacement.
+pub fn register_tx_inject_reader_for_gen(generation: u64) -> TxInjectReader {
+    TxInjectReader(TxInjectReaderGuard::new_for_gen(Some(generation)))
+}
+
+#[derive(Clone)]
+struct FailedRxExport {
+    segment_id: u64,
+    call_id: Option<i64>,
+    owner_gen: u64,
+    recording_id: u64,
+    samples: Vec<f32>,
+    thread_id: Option<String>,
+    is_group: bool,
+    seq: u64,
+}
+
+/// Metadata describing a retained failed RX recording eligible for retry.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RetainedFailedExportInfo {
+    pub segment_id: u64,
+    pub call_id: Option<i64>,
+    pub thread_id: Option<String>,
+    pub is_group: bool,
+    pub duration_ms: u64,
+}
+
+/// Metadata describing a failed RX recording evicted due to the shared memory budget.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct EvictedFailedExportInfo {
+    pub call_id: Option<i64>,
+    pub thread_id: Option<String>,
+    pub is_group: bool,
+}
+
+/// Snapshot of retained failed RX exports and eviction counters across calls.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FailedRxExportSummary {
+    pub retained: Vec<RetainedFailedExportInfo>,
+    pub total_retained_ms: u64,
+    pub evicted_count: u64,
+    pub evicted: Vec<EvictedFailedExportInfo>,
+}
+
+/// Lookup status for a failed RX export requested by `call_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailedExportLookup {
+    Found(RetainedFailedExportInfo),
+    Evicted(EvictedFailedExportInfo),
+    NotFound,
+}
+
+#[derive(Default)]
+struct RxAudioTap {
+    active: bool,
+    call_id: Option<i64>,
+    generation: u64,
+    recording_id: u64,
+    next_recording_id: u64,
+    thread_id: Option<String>,
+    is_group: bool,
+    samples: Vec<f32>,
+    failed_exports: Vec<FailedRxExport>,
+    next_segment_id: u64,
+    next_failed_seq: u64,
+    evicted_failed_exports: u64,
+    evicted_history: VecDeque<EvictedFailedExportInfo>,
+    started_at: i64,
+}
+
+/// Metadata describing an exported WAV recording captured from a live VoIP call.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RecordedAudioInfo {
+    pub path: String,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bytes: usize,
+}
+
+fn media_owner_lock() -> &'static Mutex<()> {
+    MEDIA_OWNER_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn tx_inject_timeline() -> &'static Mutex<TxInjectTimeline> {
+    TX_INJECT_TIMELINE.get_or_init(|| {
+        Mutex::new(TxInjectTimeline {
+            samples: VecDeque::with_capacity(SAMPLE_RATE as usize * 10),
+            ..TxInjectTimeline::default()
+        })
+    })
+}
+
+fn rx_audio_tap() -> &'static Mutex<RxAudioTap> {
+    RX_AUDIO_TAP.get_or_init(|| Mutex::new(RxAudioTap::default()))
+}
+
+fn rx_export_lock() -> &'static Mutex<()> {
+    RX_EXPORT_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn virtual_video_slot() -> &'static Mutex<Option<String>> {
+    VIRTUAL_VIDEO_SOURCE.get_or_init(|| Mutex::new(None))
+}
+
+/// Enable or disable headless virtual-audio-only mode (skips OS `cpal` audio device setup).
+pub fn set_virtual_audio_only(enabled: bool) {
+    VIRTUAL_AUDIO_ONLY.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether virtual-audio-only mode is currently active.
+pub fn is_virtual_audio_only() -> bool {
+    VIRTUAL_AUDIO_ONLY.load(Ordering::Relaxed)
+}
+
+/// Configure or clear a virtual camera source file (image or video) for headless video calls.
+pub fn set_virtual_video_source(path: Option<&str>) {
+    if let Ok(mut g) = virtual_video_slot().lock() {
+        *g = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+}
+
+/// Return the currently configured virtual camera file path, if any.
+pub fn virtual_video_source() -> Option<String> {
+    virtual_video_slot().lock().ok().and_then(|g| g.clone())
+}
+
+/// Reset live outgoing TTS audio and stop/clear any active incoming RX audio tap while preserving
+/// previously failed exports in `failed_exports` for manual retry.
+pub fn reset_call_audio_buffers() {
+    let _owner_guard = media_owner_lock().lock().ok();
+    let tl_guard = tx_inject_timeline().lock().ok();
+    let tap_guard = rx_audio_tap().lock().ok();
+    if let Some(mut tl) = tl_guard {
+        tl.call_id = None;
+        tl.generation = 0;
+        tl.base_offset = 0;
+        tl.samples.clear();
+        for (cursor, _) in tl.readers.values_mut() {
+            *cursor = 0;
+        }
+    }
+    if let Some(mut tap) = tap_guard {
+        tap.active = false;
+        tap.call_id = None;
+        tap.generation = 0;
+        tap.recording_id = 0;
+        tap.thread_id = None;
+        tap.is_group = false;
+        tap.samples.clear();
+        tap.started_at = 0;
+    }
+}
+
+/// Clear all retained failed RX exports and eviction counters (explicit test/reset helper).
+pub fn clear_failed_rx_exports() {
+    if let Ok(mut tap) = rx_audio_tap().lock() {
+        tap.failed_exports.clear();
+        tap.next_segment_id = 0;
+        tap.next_recording_id = 0;
+        tap.next_failed_seq = 0;
+        tap.evicted_failed_exports = 0;
+        tap.evicted_history.clear();
+    }
+}
+
+fn next_segment_id(tap: &mut RxAudioTap) -> u64 {
+    tap.next_segment_id = tap.next_segment_id.saturating_add(1).max(1);
+    tap.next_segment_id
+}
+
+fn next_recording_id(tap: &mut RxAudioTap) -> u64 {
+    tap.next_recording_id = tap.next_recording_id.saturating_add(1).max(1);
+    tap.next_recording_id
+}
+
+fn failed_segment_matches_live_owner(
+    e: &FailedRxExport,
+    target_key: Option<i64>,
+    tap_gen: u64,
+    tap_recording_id: u64,
+    meta_tid: Option<&str>,
+    meta_grp: bool,
+) -> bool {
+    if e.call_id != target_key {
+        return false;
+    }
+    match target_key {
+        None => tap_recording_id != 0 && e.recording_id == tap_recording_id,
+        Some(_) => {
+            let gen_ok = e.owner_gen == 0 || tap_gen == 0 || e.owner_gen == tap_gen;
+            let meta_ok = match (e.thread_id.as_deref(), meta_tid) {
+                (Some(a), Some(b)) => a == b && e.is_group == meta_grp,
+                (None, None) => e.is_group == meta_grp,
+                _ => false,
+            };
+            let rec_ok =
+                tap_recording_id == 0 || e.recording_id == 0 || e.recording_id == tap_recording_id;
+            gen_ok && meta_ok && rec_ok
+        }
+    }
+}
+
+/// Reset live TX/RX audio buffers only when the locked owner still matches `(call_id, generation)`,
+/// preventing an evicted prior call destructor from wiping a newer call's buffers.
+/// Preserves failed RX recording exports for retry.
+pub fn reset_call_audio_buffers_if_owner(call_id: i64, generation: u64) {
+    let _owner_guard = media_owner_lock().lock().ok();
+    let tl_guard = tx_inject_timeline().lock().ok();
+    let tap_guard = rx_audio_tap().lock().ok();
+    if let Some(mut tl) = tl_guard {
+        if tl.call_id == Some(call_id) && tl.generation == generation {
+            tl.call_id = None;
+            tl.generation = 0;
+            tl.base_offset = 0;
+            tl.samples.clear();
+            for (cursor, _) in tl.readers.values_mut() {
+                *cursor = 0;
+            }
+        }
+    }
+    if let Some(mut tap) = tap_guard {
+        if tap.call_id == Some(call_id) && tap.generation == generation {
+            tap.active = false;
+            tap.call_id = None;
+            tap.generation = 0;
+            tap.recording_id = 0;
+            tap.thread_id = None;
+            tap.is_group = false;
+            tap.samples.clear();
+            tap.started_at = 0;
+        }
+    }
+}
+
+fn enforce_failed_exports_budget(tap: &mut RxAudioTap, keep_segment_id: Option<u64>) {
+    if let Some(keep_id) = keep_segment_id {
+        if let Some(entry) = tap
+            .failed_exports
+            .iter_mut()
+            .find(|e| e.segment_id == keep_id)
+        {
+            if entry.samples.len() > MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
+                let drop_n = entry.samples.len() - MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES;
+                entry.samples.drain(..drop_n);
+            }
+        }
+    }
+    loop {
+        let total: usize = tap.failed_exports.iter().map(|e| e.samples.len()).sum();
+        if total <= MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
+            break;
+        }
+        let victim_idx = tap
+            .failed_exports
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| Some(e.segment_id) != keep_segment_id)
+            .min_by_key(|(_, e)| (e.seq, e.segment_id))
+            .map(|(idx, _)| idx);
+        let Some(idx) = victim_idx else {
+            break;
+        };
+        let removed = tap.failed_exports.remove(idx);
+        tap.evicted_failed_exports = tap.evicted_failed_exports.saturating_add(1);
+        if tap.evicted_history.len() >= 64 {
+            tap.evicted_history.pop_front();
+        }
+        tap.evicted_history.push_back(EvictedFailedExportInfo {
+            call_id: removed.call_id,
+            thread_id: removed.thread_id,
+            is_group: removed.is_group,
+        });
+    }
+}
+
+fn apply_active_media_call_owner(
+    tl: &mut TxInjectTimeline,
+    tap: &mut RxAudioTap,
+    call_id: Option<i64>,
+    generation: u64,
+) {
+    if (tl.call_id.is_some() && (tl.call_id != call_id || tl.generation != generation))
+        || call_id.is_none()
+    {
+        tl.base_offset = 0;
+        tl.samples.clear();
+        for (cursor, _) in tl.readers.values_mut() {
+            *cursor = 0;
+        }
+    }
+    tl.call_id = call_id;
+    tl.generation = generation;
+
+    if (tap.call_id.is_some() && (tap.call_id != call_id || tap.generation != generation))
+        || call_id.is_none()
+    {
+        tap.active = false;
+        tap.recording_id = 0;
+        tap.thread_id = None;
+        tap.is_group = false;
+        tap.samples.clear();
+        tap.started_at = 0;
+    }
+    tap.call_id = call_id;
+    tap.generation = generation;
+}
+
+/// Associate queued TX/RX call audio buffers with `(call_id, generation)`, clearing live buffers
+/// atomically whenever switching from a different prior owner while keeping failed exports intact.
+pub fn set_active_media_call_owner(call_id: Option<i64>, generation: u64) {
+    let _owner_guard = media_owner_lock().lock().ok();
+    let Ok(mut tl) = tx_inject_timeline().lock() else {
+        return;
+    };
+    let Ok(mut tap) = rx_audio_tap().lock() else {
+        return;
+    };
+    apply_active_media_call_owner(&mut tl, &mut tap, call_id, generation);
+}
+
+/// Associate queued TX/RX call audio buffers with `call_id`, clearing stale buffers whenever
+/// switching from a different prior call.
+pub fn set_active_media_call_id(call_id: Option<i64>) {
+    let _owner_guard = media_owner_lock().lock().ok();
+    let Ok(mut tl) = tx_inject_timeline().lock() else {
+        return;
+    };
+    let Ok(mut tap) = rx_audio_tap().lock() else {
+        return;
+    };
+    let cur_gen = match call_id {
+        Some(cid) => {
+            if tl.call_id == Some(cid) {
+                tl.generation
+            } else {
+                MEDIA_CALL_GEN_SEQ.fetch_add(1, Ordering::Relaxed)
+            }
+        }
+        None => 0,
+    };
+    apply_active_media_call_owner(&mut tl, &mut tap, call_id, cur_gen);
+}
+
+/// Rebind live TX/RX call audio ownership when a group extra leg is promoted to the primary leg,
+/// preserving live samples, recording tap metadata, and any retained failed export segments.
+pub fn rebind_active_media_call_id(old_call_id: i64, new_call_id: i64, generation: u64) {
+    if old_call_id == new_call_id {
+        return;
+    }
+    let _owner_guard = media_owner_lock().lock().ok();
+    let Ok(mut tl) = tx_inject_timeline().lock() else {
+        return;
+    };
+    let Ok(mut tap) = rx_audio_tap().lock() else {
+        return;
+    };
+    if tl.call_id == Some(old_call_id) && tl.generation == generation {
+        tl.call_id = Some(new_call_id);
+    }
+    if tap.call_id == Some(old_call_id) && tap.generation == generation {
+        tap.call_id = Some(new_call_id);
+        for entry in tap.failed_exports.iter_mut().filter(|e| {
+            e.call_id == Some(old_call_id) && (e.owner_gen == 0 || e.owner_gen == generation)
+        }) {
+            entry.call_id = Some(new_call_id);
+            if entry.owner_gen == 0 {
+                entry.owner_gen = generation;
+            }
+        }
+    }
+}
+
+/// Enqueue 16 kHz mono `f32` PCM samples to be mixed into outgoing call audio.
+/// Returns the number of samples accepted (bounded to 10 minutes total).
+pub fn enqueue_call_audio_pcm(samples: &[f32]) -> usize {
+    let Ok(mut tl) = tx_inject_timeline().lock() else {
+        return 0;
+    };
+    let avail = MAX_TX_INJECT_SAMPLES.saturating_sub(tl.samples.len());
+    let take = samples.len().min(avail);
+    for &s in &samples[..take] {
+        tl.samples.push_back(s.clamp(-1.0, 1.0));
+    }
+    take
+}
+
+/// Enqueue 16 kHz mono `f32` PCM samples only if `expected_call_id` still owns the TX timeline
+/// under the timeline lock.
+///
+/// # Errors
+/// Returns an error if the timeline mutex is poisoned or the active call changed/ended.
+pub fn enqueue_call_audio_pcm_for_call(expected_call_id: i64, samples: &[f32]) -> Result<usize> {
+    let mut tl = tx_inject_timeline()
+        .lock()
+        .map_err(|_| anyhow!("TX audio timeline mutex poisoned"))?;
+    if tl.call_id != Some(expected_call_id) {
+        return Err(anyhow!(
+            "Cuộc gọi #{expected_call_id} đã thay đổi hoặc kết thúc trước khi phát âm thanh"
+        ));
+    }
+    let avail = MAX_TX_INJECT_SAMPLES.saturating_sub(tl.samples.len());
+    let take = samples.len().min(avail);
+    for &s in &samples[..take] {
+        tl.samples.push_back(s.clamp(-1.0, 1.0));
+    }
+    Ok(take)
+}
+
+/// Clear any queued outgoing call audio samples.
+pub fn clear_call_audio_queue() {
+    if let Ok(mut tl) = tx_inject_timeline().lock() {
+        tl.base_offset = 0;
+        tl.samples.clear();
+        for (cursor, _) in tl.readers.values_mut() {
+            *cursor = 0;
+        }
+    }
+}
+
+/// Clear queued outgoing call audio samples only when `expected_call_id` owns the TX timeline.
+///
+/// # Errors
+/// Returns an error if the timeline mutex is poisoned or `expected_call_id` is no longer active.
+pub fn clear_call_audio_queue_for_call(expected_call_id: i64) -> Result<()> {
+    let mut tl = tx_inject_timeline()
+        .lock()
+        .map_err(|_| anyhow!("TX audio timeline mutex poisoned"))?;
+    if tl.call_id != Some(expected_call_id) {
+        return Err(anyhow!(
+            "Cuộc gọi #{expected_call_id} đã thay đổi hoặc kết thúc trước khi xóa hàng đợi âm thanh"
+        ));
+    }
+    tl.base_offset = 0;
+    tl.samples.clear();
+    for (cursor, _) in tl.readers.values_mut() {
+        *cursor = 0;
+    }
+    Ok(())
+}
+
+/// Return the remaining duration (in milliseconds) of queued outgoing call audio.
+pub fn call_audio_queue_ms() -> u64 {
+    let len = tx_inject_timeline()
+        .lock()
+        .map(|tl| tl.samples.len())
+        .unwrap_or(0);
+    (len as u64 * 1000) / u64::from(SAMPLE_RATE)
+}
+
+fn read_tx_inject_frame(reader_id: u64, count: usize) -> Vec<f32> {
+    let Ok(mut tl) = tx_inject_timeline().lock() else {
+        return Vec::new();
+    };
+    let Some(&(cursor, req_gen)) = tl.readers.get(&reader_id) else {
+        let n = tl.samples.len().min(count);
+        return tl.samples.drain(..n).collect();
+    };
+    if req_gen.is_some_and(|g| g != tl.generation) {
+        return Vec::new();
+    }
+    let rel = cursor.saturating_sub(tl.base_offset) as usize;
+    if rel >= tl.samples.len() {
+        return Vec::new();
+    }
+    let avail = tl.samples.len() - rel;
+    let take = avail.min(count);
+    let mut out = Vec::with_capacity(take);
+    for i in 0..take {
+        out.push(tl.samples[rel + i]);
+    }
+    if let Some((pos, _)) = tl.readers.get_mut(&reader_id) {
+        *pos += take as u64;
+    }
+    tl.compact();
+    out
+}
+
+fn push_rx_audio_tap_for_gen(expected_gen: Option<u64>, pcm: &[f32]) {
+    let Ok(mut tap) = rx_audio_tap().lock() else {
+        return;
+    };
+    if !tap.active || expected_gen.is_some_and(|g| g != tap.generation) {
+        return;
+    }
+    let cur_key = tap.call_id;
+    let failed_len: usize = tap
+        .failed_exports
+        .iter()
+        .filter(|e| {
+            failed_segment_matches_live_owner(
+                e,
+                cur_key,
+                tap.generation,
+                tap.recording_id,
+                tap.thread_id.as_deref(),
+                tap.is_group,
+            )
+        })
+        .map(|e| e.samples.len())
+        .sum();
+    let used = tap.samples.len().saturating_add(failed_len);
+    let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(used);
+    if avail == 0 {
+        return;
+    }
+    let take = pcm.len().min(avail);
+    tap.samples.extend_from_slice(&pcm[..take]);
+}
+
+/// Append received remote 16 kHz mono `f32` PCM samples to the active RX audio recording tap.
+pub fn push_rx_audio_tap_samples(pcm: &[f32]) {
+    push_rx_audio_tap_for_gen(None, pcm);
+}
+
+/// Append received remote 16 kHz mono `f32` PCM samples only if `generation` still owns the RX tap.
+pub fn push_rx_audio_tap_samples_for_gen(generation: u64, pcm: &[f32]) {
+    push_rx_audio_tap_for_gen(Some(generation), pcm);
+}
+
+/// Start (or restart) recording incoming remote call audio into the bounded RX PCM tap.
+pub fn start_call_audio_recording() {
+    if let Ok(mut tap) = rx_audio_tap().lock() {
+        let cur_key = tap.call_id;
+        let cur_gen = tap.generation;
+        tap.recording_id = next_recording_id(&mut tap);
+        tap.active = true;
+        tap.samples.clear();
+        if cur_key.is_some() {
+            tap.failed_exports.retain(|e| {
+                !(e.call_id == cur_key
+                    && (e.owner_gen == 0 || cur_gen == 0 || e.owner_gen == cur_gen))
+            });
+        }
+        tap.started_at = crate::login::unix_now();
+    }
+}
+
+/// Start recording incoming remote call audio only if `expected_call_id` currently owns the RX tap.
+///
+/// # Errors
+/// Returns an error if the tap mutex is poisoned or the call owner changed before start acquired the lock.
+pub fn start_call_audio_recording_for_call(
+    expected_call_id: i64,
+    thread_id: Option<String>,
+    is_group: bool,
+) -> Result<()> {
+    let mut tap = rx_audio_tap()
+        .lock()
+        .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+    if tap.call_id != Some(expected_call_id) {
+        return Err(anyhow!(
+            "Cuộc gọi #{expected_call_id} không còn sở hữu bộ ghi âm hiện tại"
+        ));
+    }
+    tap.recording_id = next_recording_id(&mut tap);
+    tap.active = true;
+    tap.thread_id = thread_id;
+    tap.is_group = is_group;
+    tap.samples.clear();
+    let cur_gen = tap.generation;
+    let cur_tid = tap.thread_id.clone();
+    let cur_grp = tap.is_group;
+    tap.failed_exports.retain(|e| {
+        !(e.call_id == Some(expected_call_id)
+            && (e.owner_gen == 0 || cur_gen == 0 || e.owner_gen == cur_gen)
+            && e.thread_id == cur_tid
+            && e.is_group == cur_grp)
+    });
+    tap.started_at = crate::login::unix_now();
+    Ok(())
+}
+
+/// Return `(is_recording, recorded_duration_ms)` for the currently active call owner.
+pub fn call_audio_recording_status() -> (bool, u64) {
+    let Ok(tap) = rx_audio_tap().lock() else {
+        return (false, 0);
+    };
+    let failed_len: usize = tap
+        .failed_exports
+        .iter()
+        .filter(|e| {
+            failed_segment_matches_live_owner(
+                e,
+                tap.call_id,
+                tap.generation,
+                tap.recording_id,
+                tap.thread_id.as_deref(),
+                tap.is_group,
+            )
+        })
+        .map(|e| e.samples.len())
+        .sum();
+    let total = failed_len.saturating_add(tap.samples.len());
+    let ms = (total as u64 * 1000) / u64::from(SAMPLE_RATE);
+    (tap.active, ms)
+}
+
+/// Return `(is_recording, recorded_duration_ms)` scoped strictly to `expected_call_id`.
+pub fn call_audio_recording_status_for_call(expected_call_id: Option<i64>) -> (bool, u64) {
+    let Some(cid) = expected_call_id else {
+        return (false, 0);
+    };
+    let Ok(tap) = rx_audio_tap().lock() else {
+        return (false, 0);
+    };
+    if tap.call_id != Some(cid) {
+        return (false, 0);
+    }
+    let failed_len: usize = tap
+        .failed_exports
+        .iter()
+        .filter(|e| {
+            failed_segment_matches_live_owner(
+                e,
+                Some(cid),
+                tap.generation,
+                tap.recording_id,
+                tap.thread_id.as_deref(),
+                tap.is_group,
+            )
+        })
+        .map(|e| e.samples.len())
+        .sum();
+    let ms =
+        ((tap.samples.len().saturating_add(failed_len) as u64) * 1000) / u64::from(SAMPLE_RATE);
+    (tap.active, ms)
+}
+
+/// Summarize retained failed RX exports and eviction history across calls.
+pub fn failed_rx_export_summary() -> FailedRxExportSummary {
+    let Ok(tap) = rx_audio_tap().lock() else {
+        return FailedRxExportSummary::default();
+    };
+    let mut entries: Vec<_> = tap
+        .failed_exports
+        .iter()
+        .map(|e| {
+            (
+                (e.seq, e.segment_id),
+                RetainedFailedExportInfo {
+                    segment_id: e.segment_id,
+                    call_id: e.call_id,
+                    thread_id: e.thread_id.clone(),
+                    is_group: e.is_group,
+                    duration_ms: (e.samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE),
+                },
+            )
+        })
+        .collect();
+    entries.sort_by_key(|b| std::cmp::Reverse(b.0));
+    let total_samples: usize = tap.failed_exports.iter().map(|e| e.samples.len()).sum();
+    FailedRxExportSummary {
+        retained: entries.into_iter().map(|(_, info)| info).collect(),
+        total_retained_ms: (total_samples as u64 * 1000) / u64::from(SAMPLE_RATE),
+        evicted_count: tap.evicted_failed_exports,
+        evicted: tap.evicted_history.iter().cloned().collect(),
+    }
+}
+
+/// Inspect whether a failed RX export for `call_id` is currently retained, was evicted, or is absent.
+pub fn lookup_failed_rx_export(call_id: Option<i64>) -> FailedExportLookup {
+    let Ok(tap) = rx_audio_tap().lock() else {
+        return FailedExportLookup::NotFound;
+    };
+    let matching: Vec<&FailedRxExport> = tap
+        .failed_exports
+        .iter()
+        .filter(|e| e.call_id == call_id)
+        .collect();
+    if !matching.is_empty() {
+        let latest = matching
+            .iter()
+            .max_by_key(|e| (e.seq, e.segment_id))
+            .copied()
+            .expect("matching non-empty");
+        let samples_len = if call_id.is_some() {
+            matching.iter().map(|e| e.samples.len()).sum()
+        } else {
+            latest.samples.len()
+        };
+        return FailedExportLookup::Found(RetainedFailedExportInfo {
+            segment_id: latest.segment_id,
+            call_id,
+            thread_id: latest.thread_id.clone(),
+            is_group: latest.is_group,
+            duration_ms: (samples_len as u64 * 1000) / u64::from(SAMPLE_RATE),
+        });
+    }
+    if let Some(ev) = tap
+        .evicted_history
+        .iter()
+        .rev()
+        .find(|e| e.call_id == call_id)
+    {
+        return FailedExportLookup::Evicted(ev.clone());
+    }
+    FailedExportLookup::NotFound
+}
+
+/// Encode 16 kHz mono `f32` PCM samples into a standard RIFF/WAVE 16-bit PCM byte buffer.
+pub fn encode_pcm_16k_to_wav(samples: &[f32]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36_u32.saturating_add(data_bytes);
+    let byte_rate = SAMPLE_RATE * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let pcm_i16 = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&pcm_i16.to_le_bytes());
+    }
+    out
+}
+
+fn decode_wav_mono_frame(raw: &[u8], fmt: u16, bits: u16, ch: usize, frame_idx: usize) -> f32 {
+    let mut sum = 0.0_f32;
+    match (fmt, bits) {
+        (1, 8) => {
+            let step = ch;
+            for c in 0..ch {
+                let i = frame_idx * step + c;
+                sum += (raw[i] as f32 - 128.0) / 128.0;
+            }
+        }
+        (1, 16) => {
+            let step = ch * 2;
+            for c in 0..ch {
+                let i = frame_idx * step + c * 2;
+                let s = i16::from_le_bytes([raw[i], raw[i + 1]]);
+                sum += s as f32 / 32768.0;
+            }
+        }
+        (1, 24) => {
+            let step = ch * 3;
+            for c in 0..ch {
+                let i = frame_idx * step + c * 3;
+                let sign = if (raw[i + 2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let s = i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], sign]);
+                sum += s as f32 / 8_388_608.0;
+            }
+        }
+        (1, 32) => {
+            let step = ch * 4;
+            for c in 0..ch {
+                let i = frame_idx * step + c * 4;
+                let s = i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+                sum += s as f32 / 2_147_483_648.0;
+            }
+        }
+        (3, 32) => {
+            let step = ch * 4;
+            for c in 0..ch {
+                let i = frame_idx * step + c * 4;
+                sum += f32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+            }
+        }
+        _ => {}
+    }
+    (sum / ch as f32).clamp(-1.0, 1.0)
+}
+
+/// Decode a RIFF/WAVE stream (`fmt ` + bounded prefix of `data`) into 16 kHz mono `f32` PCM,
+/// seeking past non-audio chunks and reading at most the source frames needed for the 10-minute cap.
+///
+/// # Errors
+/// Returns an error if the stream is not a valid WAV file or uses an unsupported audio codec.
+pub fn decode_wav_reader_to_pcm_16k<R: Read + Seek>(reader: &mut R) -> Result<Vec<f32>> {
+    const MAX_WAV_CHANNELS: u16 = 32;
+    const MIN_WAV_SAMPLE_RATE: u32 = 4_000;
+    const MAX_WAV_SAMPLE_RATE: u32 = 384_000;
+    const MAX_WAV_BLOCK_BYTES: usize = 256 * 1024;
+    const INITIAL_WAV_OUT_CAP: usize = 64 * 1024;
+    const MAX_WAV_CHUNKS: usize = 1024;
+    const BLOCK_FRAMES: usize = 4096;
+
+    let mut header = [0_u8; 12];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"))?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err(anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"));
+    }
+
+    let stream_len = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(12))?;
+
+    let mut audio_format: Option<u16> = None;
+    let mut channels: u16 = 0;
+    let mut src_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_chunk: Option<(u64, u64)> = None;
+    let mut chunk_count: usize = 0;
+
+    loop {
+        let mut chdr = [0_u8; 8];
+        match reader.read_exact(&mut chdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        chunk_count += 1;
+        if chunk_count > MAX_WAV_CHUNKS {
+            return Err(anyhow!("Số lượng chunk WAV vượt giới hạn"));
+        }
+        let chunk_id = &chdr[0..4];
+        let chunk_len = u64::from(u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]));
+        let pad = chunk_len % 2;
+        let cur_pos = reader.stream_position()?;
+        let chunk_end = cur_pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"))?;
+        if chunk_end > stream_len {
+            return Err(anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"));
+        }
+        let next_chunk_pos = chunk_end.saturating_add(pad).min(stream_len);
+
+        if chunk_id == b"fmt " {
+            if chunk_len < 16 {
+                return Err(anyhow!("WAV fmt chunk quá ngắn"));
+            }
+            let read_len = (chunk_len as usize).min(64 * 1024);
+            let mut fmt_buf = vec![0_u8; read_len];
+            reader
+                .read_exact(&mut fmt_buf)
+                .map_err(|_| anyhow!("WAV fmt chunk quá ngắn"))?;
+            let fmt_raw = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+            channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+            src_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+            let resolved_fmt = if fmt_raw == 0xFFFE && fmt_buf.len() >= 26 {
+                u16::from_le_bytes([fmt_buf[24], fmt_buf[25]])
+            } else {
+                fmt_raw
+            };
+            audio_format = Some(resolved_fmt);
+            if data_chunk.is_some() {
+                break;
+            }
+            reader.seek(SeekFrom::Start(next_chunk_pos))?;
+        } else if chunk_id == b"data" {
+            data_chunk = Some((cur_pos, chunk_len));
+            if audio_format.is_some() {
+                break;
+            }
+            reader.seek(SeekFrom::Start(next_chunk_pos))?;
+        } else {
+            reader.seek(SeekFrom::Start(next_chunk_pos))?;
+        }
+    }
+
+    let fmt = audio_format.ok_or_else(|| anyhow!("Thiếu chunk fmt trong tệp WAV"))?;
+    let (data_offset, data_len) =
+        data_chunk.ok_or_else(|| anyhow!("Thiếu chunk data trong tệp WAV"))?;
+    if channels == 0 || channels > MAX_WAV_CHANNELS {
+        return Err(anyhow!("Thông số kênh WAV không hợp lệ ({channels})"));
+    }
+    if !(MIN_WAV_SAMPLE_RATE..=MAX_WAV_SAMPLE_RATE).contains(&src_rate) {
+        return Err(anyhow!("Tần số mẫu WAV không hợp lệ ({src_rate})"));
+    }
+
+    let bytes_per_sample: usize = match (fmt, bits_per_sample) {
+        (1, 8) => 1,
+        (1, 16) => 2,
+        (1, 24) => 3,
+        (1, 32) | (3, 32) => 4,
+        _ => {
+            return Err(anyhow!(
+                "Định dạng WAV không hỗ trợ (format={fmt}, bits={bits_per_sample})"
+            ));
+        }
+    };
+
+    let ch = channels as usize;
+    let frame_bytes = ch
+        .checked_mul(bytes_per_sample)
+        .ok_or_else(|| anyhow!("Thông số kênh WAV không hợp lệ"))?;
+    let declared_frames = data_len / (frame_bytes as u64);
+    if declared_frames == 0 {
+        return Ok(Vec::new());
+    }
+
+    let data_end = data_offset
+        .checked_add(data_len)
+        .ok_or_else(|| anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"))?;
+    if data_end > stream_len {
+        return Err(anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"));
+    }
+
+    let needed_src_frames = if src_rate == SAMPLE_RATE {
+        declared_frames.min(MAX_TX_INJECT_SAMPLES as u64) as usize
+    } else {
+        let cap_frames =
+            (((MAX_TX_INJECT_SAMPLES as u128) * u128::from(src_rate)) / u128::from(SAMPLE_RATE))
+                .saturating_add(2);
+        declared_frames.min(cap_frames as u64) as usize
+    };
+    let _read_cap_bytes = needed_src_frames
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| anyhow!("Kích thước bộ đệm WAV vượt giới hạn"))?;
+
+    reader.seek(SeekFrom::Start(data_offset))?;
+
+    let block_frames = BLOCK_FRAMES.min((MAX_WAV_BLOCK_BYTES / frame_bytes).max(1));
+    if src_rate == SAMPLE_RATE {
+        let target_len = needed_src_frames.min(MAX_TX_INJECT_SAMPLES);
+        let mut raw_block = vec![0_u8; block_frames.min(target_len).max(1) * frame_bytes];
+        let mut out = Vec::with_capacity(target_len.min(INITIAL_WAV_OUT_CAP));
+        let mut remaining = target_len;
+        while remaining > 0 {
+            let batch = remaining.min(block_frames);
+            let byte_len = batch * frame_bytes;
+            reader
+                .read_exact(&mut raw_block[..byte_len])
+                .map_err(|_| anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"))?;
+            for f in 0..batch {
+                out.push(decode_wav_mono_frame(
+                    &raw_block[..byte_len],
+                    fmt,
+                    bits_per_sample,
+                    ch,
+                    f,
+                ));
+            }
+            remaining -= batch;
+        }
+        return Ok(out);
+    }
+
+    struct StreamingWavMono<'a, R: Read> {
+        reader: &'a mut R,
+        fmt: u16,
+        bits_per_sample: u16,
+        ch: usize,
+        frame_bytes: usize,
+        block_frames: usize,
+        total_frames: usize,
+        next_read_frame: usize,
+        raw_buf: Vec<u8>,
+        block_start: usize,
+        block: Vec<f32>,
+        prev_sample: Option<(usize, f32)>,
+    }
+
+    impl<'a, R: Read> StreamingWavMono<'a, R> {
+        fn load_next_block(&mut self) -> Result<()> {
+            if let Some(&last_val) = self.block.last() {
+                self.prev_sample = Some((self.block_start + self.block.len() - 1, last_val));
+            }
+            let remaining = self.total_frames.saturating_sub(self.next_read_frame);
+            let batch = remaining.min(self.block_frames);
+            if batch == 0 {
+                return Err(anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"));
+            }
+            let byte_len = batch * self.frame_bytes;
+            self.reader
+                .read_exact(&mut self.raw_buf[..byte_len])
+                .map_err(|_| anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"))?;
+            self.block_start = self.next_read_frame;
+            self.next_read_frame += batch;
+            self.block.clear();
+            for f in 0..batch {
+                self.block.push(decode_wav_mono_frame(
+                    &self.raw_buf[..byte_len],
+                    self.fmt,
+                    self.bits_per_sample,
+                    self.ch,
+                    f,
+                ));
+            }
+            Ok(())
+        }
+
+        fn sample_at(&mut self, idx: usize) -> Result<f32> {
+            if let Some((p_idx, p_val)) = self.prev_sample {
+                if idx == p_idx {
+                    return Ok(p_val);
+                }
+            }
+            while idx >= self.block_start + self.block.len() {
+                self.load_next_block()?;
+            }
+            let offset = idx
+                .checked_sub(self.block_start)
+                .ok_or_else(|| anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"))?;
+            Ok(self.block[offset])
+        }
+    }
+
+    let avail_frames = needed_src_frames;
+    let target_len = (((avail_frames as u128) * u128::from(SAMPLE_RATE)) / u128::from(src_rate))
+        .min(MAX_TX_INJECT_SAMPLES as u128) as usize;
+    let mut resampled = Vec::with_capacity(target_len.min(INITIAL_WAV_OUT_CAP));
+    let ratio = src_rate as f64 / f64::from(SAMPLE_RATE);
+    let mut stream = StreamingWavMono {
+        reader,
+        fmt,
+        bits_per_sample,
+        ch,
+        frame_bytes,
+        block_frames,
+        total_frames: avail_frames,
+        next_read_frame: 0,
+        raw_buf: vec![0_u8; block_frames.min(avail_frames).max(1) * frame_bytes],
+        block_start: 0,
+        block: Vec::with_capacity(block_frames.min(avail_frames)),
+        prev_sample: None,
+    };
+    for out_idx in 0..target_len {
+        let src_pos = out_idx as f64 * ratio;
+        let idx0 = (src_pos.floor() as usize).min(avail_frames - 1);
+        let idx1 = (idx0 + 1).min(avail_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        let s0 = stream.sample_at(idx0)?;
+        let s1 = if idx1 == idx0 {
+            s0
+        } else {
+            stream.sample_at(idx1)?
+        };
+        resampled.push((s0 * (1.0 - frac) + s1 * frac).clamp(-1.0, 1.0));
+    }
+    Ok(resampled)
+}
+
+/// Decode RIFF/WAVE bytes (PCM 8/16/24/32-bit or IEEE float32, any channel count/rate) into 16 kHz mono `f32` PCM,
+/// enforcing the 10-minute cap before allocating output buffers.
+///
+/// # Errors
+/// Returns an error if the buffer is not a valid WAV file or uses an unsupported audio codec.
+pub fn decode_wav_bytes_to_pcm_16k(bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.len() < 44 {
+        return Err(anyhow!("Dữ liệu không phải định dạng WAV hợp lệ"));
+    }
+    let mut cursor = std::io::Cursor::new(bytes);
+    decode_wav_reader_to_pcm_16k(&mut cursor)
+}
+
+/// Wall-clock timeout enforced on `ffmpeg` subprocess audio decoding.
+pub const FFMPEG_DECODE_TIMEOUT_SECS: u64 = 30;
+
+/// Construct `ffmpeg` arguments for decoding an audio file to 16 kHz mono float PCM,
+/// restricting inputs with `-protocol_whitelist file` prior to `-i`.
+pub fn build_ffmpeg_audio_decode_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-t".into(),
+        "600".into(),
+        "-i".into(),
+        path.as_os_str().to_os_string(),
+        "-f".into(),
+        "f32le".into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        "16000".into(),
+        "pipe:1".into(),
+    ]
+}
+
+/// Run `child` capturing bounded `stdout` (up to `max_stdout_bytes`) and `stderr` (up to 64 KiB)
+/// under a strict wall-clock `timeout`, killing and reaping the child if capped or timed out.
+///
+/// # Errors
+/// Returns an error if polling `try_wait` fails or the process exceeds `timeout`.
+pub fn run_child_bounded_stdout_with_timeout(
+    mut child: std::process::Child,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, String, bool, std::process::ExitStatus)> {
+    let capped_flag = Arc::new(AtomicBool::new(false));
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 2048];
+            while buf.len() < 64 * 1024 {
+                match err.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let take = n.min(64 * 1024 - buf.len());
+                        buf.extend_from_slice(&tmp[..take]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let stdout_capped = Arc::clone(&capped_flag);
+    let stdout_handle = child.stdout.take().map(|mut out_stream| {
+        thread::spawn(move || {
+            let mut raw = Vec::new();
+            let mut tmp = [0_u8; 8192];
+            loop {
+                match out_stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = max_stdout_bytes.saturating_sub(raw.len());
+                        let take = n.min(rem);
+                        raw.extend_from_slice(&tmp[..take]);
+                        if raw.len() >= max_stdout_bytes && n > rem {
+                            stdout_capped.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+            raw
+        })
+    });
+
+    let start = std::time::Instant::now();
+    let mut kill_for_cap_sent = false;
+    let status = loop {
+        if !kill_for_cap_sent && capped_flag.load(Ordering::Acquire) {
+            kill_for_cap_sent = true;
+            let _ = child.kill();
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(anyhow!(
+                "ffmpeg giải mã âm thanh quá thời gian ({}s)",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let raw = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let err_str = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let capped = capped_flag.load(Ordering::Acquire);
+    Ok((raw, err_str, capped, status))
+}
+
+/// Decode an audio file (pure-Rust WAV or any codec supported by `ffmpeg`) into 16 kHz mono `f32` PCM,
+/// enforcing the 10-minute PCM cap for both streaming WAV and `ffmpeg` decoding.
+///
+/// # Errors
+/// Returns an error if the file cannot be read, is not WAV and `ffmpeg` is missing, or decoding fails.
+pub fn decode_audio_file_to_pcm_16k(path: &std::path::Path) -> Result<Vec<f32>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut header = [0_u8; 12];
+    let n = f.read(&mut header)?;
+    if n == 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        f.seek(SeekFrom::Start(0))?;
+        let mut reader = std::io::BufReader::new(f);
+        return decode_wav_reader_to_pcm_16k(&mut reader);
+    }
+    drop(f);
+    if !is_ffmpeg_available() {
+        return Err(anyhow!(
+            "Tệp không phải WAV và không tìm thấy ffmpeg trong PATH để giải mã"
+        ));
+    }
+    let mut cmd = ffmpeg_command();
+    cmd.args(build_ffmpeg_audio_decode_args(path))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn()?;
+    let max_bytes = MAX_TX_INJECT_SAMPLES * 4;
+    let (raw, err_str, capped, status) = run_child_bounded_stdout_with_timeout(
+        child,
+        max_bytes,
+        Duration::from_secs(FFMPEG_DECODE_TIMEOUT_SECS),
+    )?;
+    if !capped && !status.success() {
+        return Err(anyhow!(
+            "ffmpeg giải mã âm thanh thất bại: {}",
+            err_str.trim()
+        ));
+    }
+    let aligned = raw.len().min(max_bytes);
+    let mut samples = Vec::with_capacity(aligned / 4);
+    for idx in (0..aligned.saturating_sub(3)).step_by(4) {
+        let val = f32::from_le_bytes([raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]);
+        samples.push(val.clamp(-1.0, 1.0));
+    }
+    Ok(samples)
+}
+
+/// Decode an audio file and enqueue it into the active call's outgoing audio queue.
+/// Returns the enqueued audio duration in milliseconds.
+///
+/// # Errors
+/// Returns an error if decoding the audio file fails or yields zero samples.
+pub fn enqueue_call_audio_file(path: &std::path::Path) -> Result<u64> {
+    let samples = decode_audio_file_to_pcm_16k(path)?;
+    if samples.is_empty() {
+        return Err(anyhow!("Tệp âm thanh không chứa mẫu dữ liệu nào"));
+    }
+    let accepted = enqueue_call_audio_pcm(&samples);
+    Ok((accepted as u64 * 1000) / u64::from(SAMPLE_RATE))
+}
+
+/// Decode an audio file and enqueue it only if `expected_call_id` still owns the TX timeline.
+///
+/// # Errors
+/// Returns an error if decoding fails, yields zero samples, or `expected_call_id` changed/ended.
+pub fn enqueue_call_audio_file_for_call(
+    expected_call_id: i64,
+    path: &std::path::Path,
+) -> Result<u64> {
+    let samples = decode_audio_file_to_pcm_16k(path)?;
+    if samples.is_empty() {
+        return Err(anyhow!("Tệp âm thanh không chứa mẫu dữ liệu nào"));
+    }
+    let accepted = enqueue_call_audio_pcm_for_call(expected_call_id, &samples)?;
+    Ok((accepted as u64 * 1000) / u64::from(SAMPLE_RATE))
+}
+
+fn export_call_audio_with<F>(
+    expected_call_id: Option<i64>,
+    recording_meta: Option<(Option<String>, bool)>,
+    clear: bool,
+    stop_recording: bool,
+    write_wav: F,
+) -> Result<RecordedAudioInfo>
+where
+    F: FnOnce(&[u8]) -> Result<String>,
+{
+    let _export_guard = rx_export_lock()
+        .lock()
+        .map_err(|_| anyhow!("RX export mutex poisoned"))?;
+
+    let (
+        target_key,
+        initial_gen,
+        initial_recording_id,
+        meta_tid,
+        meta_grp,
+        consumed_segment_ids,
+        live_drained,
+        samples,
+    ) = {
+        let mut tap = rx_audio_tap()
+            .lock()
+            .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+        let was_active = tap.active;
+        if let Some(exp_cid) = expected_call_id {
+            if tap.call_id != Some(exp_cid) {
+                return Err(anyhow!(
+                    "Cuộc gọi #{exp_cid} không còn sở hữu bộ ghi âm hiện tại"
+                ));
+            }
+        }
+        if expected_call_id.is_none()
+            && tap.call_id.is_none()
+            && tap.samples.is_empty()
+            && !was_active
+            && tap.recording_id == 0
+            && !tap.failed_exports.is_empty()
+        {
+            return Err(anyhow!(
+                "Không có bản ghi trực tiếp đang hoạt động; đang có bản ghi lỗi được giữ lại — hãy dùng action='retry' để xuất lại"
+            ));
+        }
+        let target_key = match expected_call_id {
+            Some(cid) => Some(cid),
+            None => tap.call_id,
+        };
+        if stop_recording {
+            tap.active = false;
+        }
+        let initial_gen = tap.generation;
+        let initial_recording_id = tap.recording_id;
+        let is_live_owner = tap.call_id == target_key;
+        let (meta_tid, meta_grp) = match recording_meta {
+            Some((Some(tid), grp)) => (Some(tid), grp),
+            _ => (tap.thread_id.clone(), tap.is_group),
+        };
+
+        let mut matching_segments: Vec<(u64, u64, Vec<f32>)> = tap
+            .failed_exports
+            .iter()
+            .filter(|e| {
+                failed_segment_matches_live_owner(
+                    e,
+                    target_key,
+                    initial_gen,
+                    initial_recording_id,
+                    meta_tid.as_deref(),
+                    meta_grp,
+                )
+            })
+            .map(|e| (e.seq, e.segment_id, e.samples.clone()))
+            .collect();
+        matching_segments.sort_by_key(|(seq, seg_id, _)| (*seq, *seg_id));
+
+        let mut retained_buf = Vec::new();
+        let mut consumed_ids = Vec::with_capacity(matching_segments.len());
+        for (_, seg_id, seg_samples) in matching_segments {
+            consumed_ids.push(seg_id);
+            retained_buf.extend(seg_samples);
+        }
+
+        if clear || stop_recording {
+            let mut combined = retained_buf;
+            let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(combined.len());
+            let live_drained = if is_live_owner && !tap.samples.is_empty() && avail > 0 {
+                let take = tap.samples.len().min(avail);
+                if take == tap.samples.len() {
+                    std::mem::take(&mut tap.samples)
+                } else {
+                    tap.samples.drain(..take).collect()
+                }
+            } else {
+                Vec::new()
+            };
+            if !live_drained.is_empty() {
+                combined.extend_from_slice(&live_drained);
+            }
+            (
+                target_key,
+                initial_gen,
+                initial_recording_id,
+                meta_tid,
+                meta_grp,
+                consumed_ids,
+                live_drained,
+                combined,
+            )
+        } else {
+            if is_live_owner {
+                let avail = MAX_RX_RECORD_SAMPLES.saturating_sub(retained_buf.len());
+                if avail > 0 && !tap.samples.is_empty() {
+                    let take = tap.samples.len().min(avail);
+                    retained_buf.extend_from_slice(&tap.samples[..take]);
+                }
+            }
+            (
+                target_key,
+                initial_gen,
+                initial_recording_id,
+                meta_tid,
+                meta_grp,
+                Vec::new(),
+                Vec::new(),
+                retained_buf,
+            )
+        }
+    };
+
+    let wav = encode_pcm_16k_to_wav(&samples);
+    let saved_path = match write_wav(&wav) {
+        Ok(path) => path,
+        Err(err) => {
+            if (clear || stop_recording) && !live_drained.is_empty() {
+                if let Ok(mut tap) = rx_audio_tap().lock() {
+                    let retain_call_id = if initial_gen > 0
+                        && tap.generation == initial_gen
+                        && tap.call_id.is_some()
+                    {
+                        tap.call_id
+                    } else {
+                        target_key
+                    };
+                    let seg_id = next_segment_id(&mut tap);
+                    tap.next_failed_seq = tap.next_failed_seq.saturating_add(1).max(1);
+                    let next_seq = tap.next_failed_seq;
+                    let mut bounded = live_drained;
+                    if bounded.len() > MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES {
+                        let drop_n = bounded.len() - MAX_FAILED_RX_EXPORT_TOTAL_SAMPLES;
+                        bounded.drain(..drop_n);
+                    }
+                    tap.failed_exports.push(FailedRxExport {
+                        segment_id: seg_id,
+                        call_id: retain_call_id,
+                        owner_gen: initial_gen,
+                        recording_id: initial_recording_id,
+                        samples: bounded,
+                        thread_id: meta_tid,
+                        is_group: meta_grp,
+                        seq: next_seq,
+                    });
+                    enforce_failed_exports_budget(&mut tap, Some(seg_id));
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    if clear || stop_recording {
+        if let Ok(mut tap) = rx_audio_tap().lock() {
+            if !consumed_segment_ids.is_empty() {
+                tap.failed_exports
+                    .retain(|e| !consumed_segment_ids.contains(&e.segment_id));
+            }
+            if stop_recording
+                && tap.recording_id == initial_recording_id
+                && !tap.active
+                && tap.samples.is_empty()
+            {
+                tap.recording_id = 0;
+            }
+        }
+    }
+
+    let duration_ms = (samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+    Ok(RecordedAudioInfo {
+        path: saved_path,
+        duration_ms,
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        bytes: wav.len(),
+    })
+}
+
+/// Snapshot the current incoming call audio tap as a 16 kHz mono WAV file at `output_path`.
+/// When `clear` is `true`, commits cleared samples only after the file write succeeds while leaving
+/// concurrent incoming samples captured during the write intact.
+///
+/// # Errors
+/// Returns an error if creating parent directories or writing the WAV file fails.
+pub fn snapshot_call_audio_to_wav(
+    output_path: &std::path::Path,
+    clear: bool,
+) -> Result<RecordedAudioInfo> {
+    export_call_audio_with(None, None, clear, false, |wav| {
+        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::data_dir::write_private_atomic(output_path, wav)?;
+        Ok(output_path.display().to_string())
+    })
+}
+
+/// Stop recording incoming call audio and write all captured PCM samples to a WAV file,
+/// preserving failed exports keyed by call ID for retry across teardown.
+///
+/// # Errors
+/// Returns an error if creating parent directories or writing the WAV file fails.
+pub fn stop_call_audio_recording_to_wav(
+    output_path: &std::path::Path,
+) -> Result<RecordedAudioInfo> {
+    export_call_audio_with(None, None, true, true, |wav| {
+        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::data_dir::write_private_atomic(output_path, wav)?;
+        Ok(output_path.display().to_string())
+    })
+}
+
+/// Write a snapshot or final stop recording directly into an exclusively opened destination file,
+/// keeping captured samples buffered until the disk write succeeds.
+///
+/// # Errors
+/// Returns an error if writing or flushing `file` fails.
+pub fn write_call_audio_recording_to_file(
+    file: &mut std::fs::File,
+    output_path: &std::path::Path,
+    clear: bool,
+    stop_recording: bool,
+) -> Result<RecordedAudioInfo> {
+    write_call_audio_recording_to_file_for_call(None, file, output_path, clear, stop_recording)
+}
+
+/// Call-scoped variant of [`write_call_audio_recording_to_file`], preserving failed exports per
+/// `expected_call_id` across call teardown.
+///
+/// # Errors
+/// Returns an error if the call owner changed before export or if writing or flushing `file` fails.
+pub fn write_call_audio_recording_to_file_for_call(
+    expected_call_id: Option<i64>,
+    file: &mut std::fs::File,
+    output_path: &std::path::Path,
+    clear: bool,
+    stop_recording: bool,
+) -> Result<RecordedAudioInfo> {
+    write_call_audio_recording_to_file_for_call_with_meta(
+        expected_call_id,
+        None,
+        false,
+        file,
+        output_path,
+        clear,
+        stop_recording,
+    )
+}
+
+/// Call-scoped export helper that records thread authorization metadata alongside any failed
+/// export retained for later `retry_failed_call_audio_export_to_file`.
+///
+/// # Errors
+/// Returns an error if the call owner changed before export or if writing or flushing `file` fails.
+pub fn write_call_audio_recording_to_file_for_call_with_meta(
+    expected_call_id: Option<i64>,
+    thread_id: Option<String>,
+    is_group: bool,
+    file: &mut std::fs::File,
+    output_path: &std::path::Path,
+    clear: bool,
+    stop_recording: bool,
+) -> Result<RecordedAudioInfo> {
+    export_call_audio_with(
+        expected_call_id,
+        Some((thread_id, is_group)),
+        clear,
+        stop_recording,
+        |wav| {
+            file.write_all(wav)?;
+            file.flush()?;
+            Ok(output_path.display().to_string())
+        },
+    )
+}
+
+/// Deterministic export wrapper allowing integration tests to inject custom WAV writers
+/// (e.g. to trigger `rebind_active_media_call_id` mid-write).
+///
+/// # Errors
+/// Propagates any live-owner mismatch or custom writer failure.
+pub fn export_call_audio_with_writer_for_test<F>(
+    expected_call_id: Option<i64>,
+    thread_id: Option<String>,
+    is_group: bool,
+    clear: bool,
+    stop_recording: bool,
+    write_wav: F,
+) -> Result<RecordedAudioInfo>
+where
+    F: FnOnce(&[u8]) -> Result<String>,
+{
+    export_call_audio_with(
+        expected_call_id,
+        Some((thread_id, is_group)),
+        clear,
+        stop_recording,
+        write_wav,
+    )
+}
+
+/// Retry writing a retained failed RX recording export to `file` while atomically validating
+/// `is_allowed(thread_id, is_group)` under the RX tap lock before reading any audio samples.
+///
+/// # Errors
+/// Returns an error if no authorized export is found (or if a matching export was evicted),
+/// if authorization is denied, or if writing `file` fails.
+pub fn retry_failed_call_audio_export_to_file_checked<F>(
+    expected_call_id: Option<i64>,
+    file: &mut std::fs::File,
+    output_path: &std::path::Path,
+    mut is_allowed: F,
+) -> Result<(RecordedAudioInfo, Option<i64>)>
+where
+    F: FnMut(Option<&str>, bool) -> bool,
+{
+    let _export_guard = rx_export_lock()
+        .lock()
+        .map_err(|_| anyhow!("RX export mutex poisoned"))?;
+
+    let (samples, consumed_segment_ids, exported_call_id) = {
+        let tap = rx_audio_tap()
+            .lock()
+            .map_err(|_| anyhow!("RX audio tap mutex poisoned"))?;
+        if let Some(cid) = expected_call_id {
+            let matching_all: Vec<&FailedRxExport> = tap
+                .failed_exports
+                .iter()
+                .filter(|e| e.call_id == Some(cid))
+                .collect();
+            if matching_all.is_empty() {
+                if let Some(ev) = tap
+                    .evicted_history
+                    .iter()
+                    .rev()
+                    .find(|e| e.call_id == Some(cid))
+                {
+                    if !is_allowed(ev.thread_id.as_deref(), ev.is_group) {
+                        return Err(anyhow!(
+                            "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm"
+                    ));
+                }
+                return Err(anyhow!("Không tìm thấy bản ghi âm lỗi nào cho call_id={cid}"));
+            }
+            let mut by_recency = matching_all.clone();
+            by_recency.sort_by_key(|e| std::cmp::Reverse((e.seq, e.segment_id)));
+            let Some(chosen) = by_recency
+                .into_iter()
+                .find(|e| is_allowed(e.thread_id.as_deref(), e.is_group))
+            else {
+                return Err(anyhow!(
+                    "Không có quyền xuất lại bản ghi của cuộc gọi ở hội thoại ngoài phạm vi được phép"
+                ));
+            };
+            let mut matching: Vec<&FailedRxExport> = matching_all
+                .into_iter()
+                .filter(|e| {
+                    e.owner_gen == chosen.owner_gen
+                        && e.thread_id == chosen.thread_id
+                        && e.is_group == chosen.is_group
+                })
+                .collect();
+            matching.sort_by_key(|e| (e.seq, e.segment_id));
+            let mut buf = Vec::new();
+            let mut ids = Vec::with_capacity(matching.len());
+            for seg in matching {
+                ids.push(seg.segment_id);
+                buf.extend_from_slice(&seg.samples);
+            }
+            (buf, ids, Some(cid))
+        } else {
+            let mut by_recency: Vec<&FailedRxExport> = tap.failed_exports.iter().collect();
+            by_recency.sort_by_key(|e| std::cmp::Reverse((e.seq, e.segment_id)));
+            let Some(chosen) = by_recency
+                .into_iter()
+                .find(|e| is_allowed(e.thread_id.as_deref(), e.is_group))
+            else {
+                if tap
+                    .evicted_history
+                    .iter()
+                    .rev()
+                    .any(|e| is_allowed(e.thread_id.as_deref(), e.is_group))
+                {
+                    return Err(anyhow!(
+                        "Bản ghi lỗi của cuộc gọi đã bị giải phóng do vượt giới hạn bộ nhớ đệm"
+                    ));
+                }
+                return Err(anyhow!("Không tìm thấy bản ghi âm lỗi nào cần thử lại"));
+            };
+            if let Some(cid) = chosen.call_id {
+                let mut same_call: Vec<&FailedRxExport> = tap
+                    .failed_exports
+                    .iter()
+                    .filter(|e| {
+                        e.call_id == Some(cid)
+                            && e.owner_gen == chosen.owner_gen
+                            && e.thread_id == chosen.thread_id
+                            && e.is_group == chosen.is_group
+                    })
+                    .collect();
+                same_call.sort_by_key(|e| (e.seq, e.segment_id));
+                let mut buf = Vec::new();
+                let mut ids = Vec::with_capacity(same_call.len());
+                for seg in same_call {
+                    ids.push(seg.segment_id);
+                    buf.extend_from_slice(&seg.samples);
+                }
+                (buf, ids, Some(cid))
+            } else if chosen.recording_id != 0 {
+                let mut same_rec: Vec<&FailedRxExport> = tap
+                    .failed_exports
+                    .iter()
+                    .filter(|e| e.call_id.is_none() && e.recording_id == chosen.recording_id)
+                    .collect();
+                same_rec.sort_by_key(|e| (e.seq, e.segment_id));
+                let mut buf = Vec::new();
+                let mut ids = Vec::with_capacity(same_rec.len());
+                for seg in same_rec {
+                    ids.push(seg.segment_id);
+                    buf.extend_from_slice(&seg.samples);
+                }
+                (buf, ids, None)
+            } else {
+                (chosen.samples.clone(), vec![chosen.segment_id], None)
+            }
+        }
+    };
+
+    let wav = encode_pcm_16k_to_wav(&samples);
+    file.write_all(&wav)?;
+    file.flush()?;
+
+    if let Ok(mut tap) = rx_audio_tap().lock() {
+        tap.failed_exports
+            .retain(|e| !consumed_segment_ids.contains(&e.segment_id));
+    }
+
+    let duration_ms = (samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+    Ok((
+        RecordedAudioInfo {
+            path: output_path.display().to_string(),
+            duration_ms,
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            bytes: wav.len(),
+        },
+        exported_call_id,
+    ))
+}
+
+/// Retry writing a previously failed RX recording export to `file` without touching any active
+/// call's live RX tap buffer.
+///
+/// # Errors
+/// Returns an error if the failed export was evicted/missing or if writing `file` fails.
+pub fn retry_failed_call_audio_export_to_file(
+    expected_call_id: Option<i64>,
+    file: &mut std::fs::File,
+    output_path: &std::path::Path,
+) -> Result<RecordedAudioInfo> {
+    let (info, _) =
+        retry_failed_call_audio_export_to_file_checked(expected_call_id, file, output_path, |_, _| {
+            true
+        })?;
+    Ok(info)
+}
 
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).
 pub fn set_mic_gain_percent(pct: u32) {
@@ -284,15 +2112,18 @@ pub fn resolve_ffmpeg_exe() -> Option<std::path::PathBuf> {
 
 /// Build a `Command` targeting the resolved `ffmpeg` binary (suppressing console flash on Windows).
 pub fn ffmpeg_command() -> std::process::Command {
-    let mut cmd = match resolve_ffmpeg_exe() {
+    let cmd = match resolve_ffmpeg_exe() {
         Some(path) => std::process::Command::new(path),
         None => std::process::Command::new("ffmpeg"),
     };
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = cmd;
         cmd.creation_flags(0x0800_0000);
+        cmd
     }
+    #[cfg(not(target_os = "windows"))]
     cmd
 }
 
@@ -528,6 +2359,7 @@ impl MediaHandle {
             false,
             None,
             None,
+            0,
         )
     }
 
@@ -545,6 +2377,7 @@ impl MediaHandle {
         is_video: bool,
         gui_tx: Option<crate::gui::GuiTx>,
         egui_ctx: Option<eframe::egui::Context>,
+        audio_gen: u64,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mic_muted = Arc::new(AtomicBool::new(false));
@@ -584,6 +2417,7 @@ impl MediaHandle {
                 is_video,
                 gui_tx,
                 egui_ctx,
+                audio_gen,
             );
         });
         threads.push(t);
@@ -1291,23 +3125,48 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
-            let desired = {
-                let sel = selected_camera_device();
-                let (_, mut cams) = list_media_devices(false);
-                if cams.is_empty() && !refreshed_empty_cams {
-                    refreshed_empty_cams = true;
-                    cams = list_media_devices(true).1;
+            let (desired, virtual_fail_msg) = {
+                if let Some(vpath) = virtual_video_source() {
+                    let candidate = format!("virtual:{vpath}");
+                    if std::path::Path::new(&vpath).is_file() && !failed_devs.contains(&candidate) {
+                        (candidate, None)
+                    } else {
+                        (
+                            String::new(),
+                            Some(format!(
+                                "⚠️ Nguồn camera ảo không khả dụng hoặc ffmpeg gặp lỗi: {vpath}"
+                            )),
+                        )
+                    }
+                } else {
+                    let sel = selected_camera_device();
+                    let (_, mut cams) = list_media_devices(false);
+                    if cams.is_empty() && !refreshed_empty_cams {
+                        refreshed_empty_cams = true;
+                        cams = list_media_devices(true).1;
+                    }
+                    (
+                        resolve_capture_camera_device(&sel, &cams, &failed_devs)
+                            .unwrap_or_default(),
+                        None,
+                    )
                 }
-                resolve_capture_camera_device(&sel, &cams, &failed_devs).unwrap_or_default()
             };
             if desired.is_empty() {
+                if let Some(mut c) = child_opt.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                current_dev.clear();
+                stream_acc.clear();
                 if !warned_missing {
                     warned_missing = true;
-                    crate::voip_log::line("VCAM", "no available camera device found");
+                    let warn_text = virtual_fail_msg.unwrap_or_else(|| {
+                        "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".to_string()
+                    });
+                    crate::voip_log::line("VCAM", format!("camera unavailable: {warn_text}"));
                     if let Some(ref gtx) = gui_tx {
-                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
-                            "⚠️ Không tìm thấy thiết bị Camera khả dụng trên máy".into(),
-                        ));
+                        let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(warn_text));
                     }
                     if let Some(ref ctx) = egui_ctx {
                         ctx.request_repaint();
@@ -1327,26 +3186,57 @@ fn spawn_camera_capture_thread(
 
                 let mut cmd = ffmpeg_command();
                 cmd.args(["-hide_banner", "-loglevel", "error"]);
-                #[cfg(target_os = "windows")]
-                cmd.args([
-                    "-f",
-                    "dshow",
-                    "-rtbufsize",
-                    "32M",
-                    "-i",
-                    &format!("video={current_dev}"),
-                ]);
-                #[cfg(target_os = "macos")]
-                cmd.args([
-                    "-f",
-                    "avfoundation",
-                    "-framerate",
-                    "30",
-                    "-i",
-                    &format!("{current_dev}:none"),
-                ]);
-                #[cfg(target_os = "linux")]
-                cmd.args(["-f", "v4l2", "-i", &current_dev]);
+                if let Some(vpath) = current_dev.strip_prefix("virtual:") {
+                    let ext = std::path::Path::new(vpath)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+                        cmd.args([
+                            "-protocol_whitelist",
+                            "file",
+                            "-re",
+                            "-loop",
+                            "1",
+                            "-framerate",
+                            "15",
+                            "-i",
+                            vpath,
+                        ]);
+                    } else {
+                        cmd.args([
+                            "-protocol_whitelist",
+                            "file",
+                            "-re",
+                            "-stream_loop",
+                            "-1",
+                            "-i",
+                            vpath,
+                        ]);
+                    }
+                } else {
+                    #[cfg(target_os = "windows")]
+                    cmd.args([
+                        "-f",
+                        "dshow",
+                        "-rtbufsize",
+                        "32M",
+                        "-i",
+                        &format!("video={current_dev}"),
+                    ]);
+                    #[cfg(target_os = "macos")]
+                    cmd.args([
+                        "-f",
+                        "avfoundation",
+                        "-framerate",
+                        "30",
+                        "-i",
+                        &format!("{current_dev}:none"),
+                    ]);
+                    #[cfg(target_os = "linux")]
+                    cmd.args(["-f", "v4l2", "-i", &current_dev]);
+                }
                 cmd.args([
                     "-vf",
                     "fps=15,scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
@@ -1914,7 +3804,9 @@ fn run_media_loop(
     is_video: bool,
     gui_tx: Option<crate::gui::GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
+    audio_gen: u64,
 ) {
+    let audio_gen_opt = (audio_gen != 0).then_some(audio_gen);
     let (h264_tx, h264_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(120);
     let (cam_au_tx, cam_au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
     let video_synced = Arc::new(AtomicBool::new(false));
@@ -1946,137 +3838,159 @@ fn run_media_loop(
         );
     }
     let mut fu_a_buf: Vec<u8> = Vec::with_capacity(65536);
-    let host = cpal::default_host();
-    let preferred_mic = selected_mic_device();
-    let input_dev = host
-        .input_devices()
-        .ok()
-        .and_then(|mut ds| {
-            if preferred_mic.is_empty() {
-                None
-            } else {
-                ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
-            }
-        })
-        .or_else(|| host.default_input_device());
-    let input_dev = match input_dev {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no input device");
-            return;
-        }
-    };
-    let output_dev = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no output device");
-            return;
-        }
-    };
-
-    let in_cfg = match input_dev.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: input config err {e}");
-            return;
-        }
-    };
-    let out_cfg = match output_dev.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: output config err {e}");
-            return;
-        }
-    };
-    let in_rate = in_cfg.sample_rate().0.max(8000);
-    let in_channels = (in_cfg.channels() as usize).max(1);
-    let out_rate = out_cfg.sample_rate().0.max(8000);
-    let out_channels = (out_cfg.channels() as usize).max(1);
-
     let input_buf: Arc<Mutex<Vec<f32>>> =
         Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
     let output_buf: Arc<Mutex<Vec<f32>>> =
         Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
-    let ib = input_buf.clone();
 
-    // Input stream: downmix stereo -> mono and downsample `in_rate` -> 16000 Hz
-    let input_stream = match input_dev.build_input_stream(
-        &in_cfg.into(),
-        move |data: &[f32], _| {
-            if let Ok(mut b) = ib.lock() {
-                let total_frames = data.len() / in_channels;
-                let step = (in_rate as f32 / SAMPLE_RATE as f32).max(1.0);
-                let out_frames = (total_frames as f32 / step) as usize;
-                for i in 0..out_frames {
-                    let src_idx = ((i as f32 * step) as usize).min(total_frames.saturating_sub(1));
-                    let mut sum = 0.0_f32;
-                    for ch in 0..in_channels {
-                        sum += data[src_idx * in_channels + ch];
-                    }
-                    b.push(sum / in_channels as f32);
+    let mut _input_stream: Option<cpal::Stream> = None;
+    let mut _output_stream: Option<cpal::Stream> = None;
+
+    if is_virtual_audio_only() {
+        crate::voip_log::line("CALL", "media running in virtual-audio-only headless mode");
+    } else {
+        let host = cpal::default_host();
+        let preferred_mic = selected_mic_device();
+        let input_dev = host
+            .input_devices()
+            .ok()
+            .and_then(|mut ds| {
+                if preferred_mic.is_empty() {
+                    None
+                } else {
+                    ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
                 }
-                if b.len() > FRAME_SAMPLES * 25 {
-                    let drop_n = b.len() - FRAME_SAMPLES * 25;
-                    b.drain(0..drop_n);
+            })
+            .or_else(|| host.default_input_device());
+
+        if let Some(input_dev) = input_dev {
+            match input_dev.default_input_config() {
+                Ok(in_cfg) => {
+                    let in_rate = in_cfg.sample_rate().0.max(8000);
+                    let in_channels = (in_cfg.channels() as usize).max(1);
+                    let ib = input_buf.clone();
+                    match input_dev.build_input_stream(
+                        &in_cfg.into(),
+                        move |data: &[f32], _| {
+                            if let Ok(mut b) = ib.lock() {
+                                let total_frames = data.len() / in_channels;
+                                let step = (in_rate as f32 / SAMPLE_RATE as f32).max(1.0);
+                                let out_frames = (total_frames as f32 / step) as usize;
+                                for i in 0..out_frames {
+                                    let src_idx = ((i as f32 * step) as usize)
+                                        .min(total_frames.saturating_sub(1));
+                                    let mut sum = 0.0_f32;
+                                    for ch in 0..in_channels {
+                                        sum += data[src_idx * in_channels + ch];
+                                    }
+                                    b.push(sum / in_channels as f32);
+                                }
+                                if b.len() > FRAME_SAMPLES * 25 {
+                                    let drop_n = b.len() - FRAME_SAMPLES * 25;
+                                    b.drain(0..drop_n);
+                                }
+                            }
+                        },
+                        |e| crate::voip_log::line("CALL", format!("input stream err: {e}")),
+                        None,
+                    ) {
+                        Ok(s) => {
+                            if let Err(e) = s.play() {
+                                crate::voip_log::line("CALL", format!("play input err: {e}"));
+                            } else {
+                                _input_stream = Some(s);
+                            }
+                        }
+                        Err(e) => {
+                            crate::voip_log::line(
+                                "CALL",
+                                format!("build input err (headless fallback): {e}"),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::voip_log::line(
+                        "CALL",
+                        format!("input config err (headless fallback): {e}"),
+                    );
                 }
             }
-        },
-        |e| eprintln!("input stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build input err {e}");
-            return;
+        } else {
+            crate::voip_log::line(
+                "CALL",
+                "no input audio device found; running TX without OS mic",
+            );
         }
-    };
-    if let Err(e) = input_stream.play() {
-        eprintln!("media: play input err {e}");
-    }
 
-    // Output stream: upsample 16000 Hz mono -> `out_rate` and duplicate across `out_channels`
-    let ob2 = output_buf.clone();
-    let output_stream = match output_dev.build_output_stream(
-        &out_cfg.into(),
-        move |data: &mut [f32], _| {
-            if let Ok(mut b) = ob2.lock() {
-                let out_frames = data.len() / out_channels;
-                let step = SAMPLE_RATE as f32 / out_rate as f32;
-                let mut consumed = 0usize;
-                for i in 0..out_frames {
-                    let src_idx = (i as f32 * step) as usize;
-                    let sample = if src_idx < b.len() {
-                        consumed = consumed.max(src_idx + 1);
-                        b[src_idx]
-                    } else {
-                        0.0
-                    };
-                    for ch in 0..out_channels {
-                        data[i * out_channels + ch] = sample;
+        if let Some(output_dev) = host.default_output_device() {
+            match output_dev.default_output_config() {
+                Ok(out_cfg) => {
+                    let out_rate = out_cfg.sample_rate().0.max(8000);
+                    let out_channels = (out_cfg.channels() as usize).max(1);
+                    let ob2 = output_buf.clone();
+                    match output_dev.build_output_stream(
+                        &out_cfg.into(),
+                        move |data: &mut [f32], _| {
+                            if let Ok(mut b) = ob2.lock() {
+                                let out_frames = data.len() / out_channels;
+                                let step = SAMPLE_RATE as f32 / out_rate as f32;
+                                let mut consumed = 0usize;
+                                for i in 0..out_frames {
+                                    let src_idx = (i as f32 * step) as usize;
+                                    let sample = if src_idx < b.len() {
+                                        consumed = consumed.max(src_idx + 1);
+                                        b[src_idx]
+                                    } else {
+                                        0.0
+                                    };
+                                    for ch in 0..out_channels {
+                                        data[i * out_channels + ch] = sample;
+                                    }
+                                }
+                                if consumed > 0 {
+                                    let drain_n = consumed.min(b.len());
+                                    b.drain(0..drain_n);
+                                }
+                            } else {
+                                for s in data.iter_mut() {
+                                    *s = 0.0;
+                                }
+                            }
+                        },
+                        |e| crate::voip_log::line("CALL", format!("output stream err: {e}")),
+                        None,
+                    ) {
+                        Ok(s) => {
+                            if let Err(e) = s.play() {
+                                crate::voip_log::line("CALL", format!("play output err: {e}"));
+                            } else {
+                                _output_stream = Some(s);
+                            }
+                        }
+                        Err(e) => {
+                            crate::voip_log::line(
+                                "CALL",
+                                format!("build output err (headless fallback): {e}"),
+                            );
+                        }
                     }
                 }
-                if consumed > 0 {
-                    let drain_n = consumed.min(b.len());
-                    b.drain(0..drain_n);
-                }
-            } else {
-                for s in data.iter_mut() {
-                    *s = 0.0;
+                Err(e) => {
+                    crate::voip_log::line(
+                        "CALL",
+                        format!("output config err (headless fallback): {e}"),
+                    );
                 }
             }
-        },
-        |e| eprintln!("output stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build output err {e}");
-            return;
+        } else {
+            crate::voip_log::line(
+                "CALL",
+                "no output audio device found; running RX without OS speaker",
+            );
         }
-    };
-    if let Err(e) = output_stream.play() {
-        eprintln!("media: play output err {e}");
     }
+    let has_output_stream = _output_stream.is_some();
 
     let mut encoder = match Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip) {
         Ok(e) => e,
@@ -2162,6 +4076,7 @@ fn run_media_loop(
     if partner_uid_u32 != 0 && partner_uid_u32 != from_uid_u32 {
         room_partners.push(partner_uid_u32);
     }
+    let tx_inject_reader = TxInjectReaderGuard::new_for_gen(audio_gen_opt);
 
     while !stop.load(Ordering::Relaxed) {
         let mut frame: Vec<f32> = {
@@ -2179,12 +4094,20 @@ fn run_media_loop(
             last_rtp_tx = std::time::Instant::now();
             let gain = (MIC_GAIN_PERCENT.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.0, 2.0);
             let mut peak = 0.0_f32;
-            if mic_muted.load(Ordering::Relaxed) || gain <= 0.001 {
+            let muted = mic_muted.load(Ordering::Relaxed);
+            if muted || gain <= 0.001 {
                 frame.fill(0.0);
             } else {
                 for s in &mut frame {
                     *s = (*s * gain).clamp(-1.0, 1.0);
                     peak = peak.max(s.abs());
+                }
+            }
+            let injected = read_tx_inject_frame(tx_inject_reader.id, FRAME_SAMPLES);
+            if !muted && !injected.is_empty() {
+                for (dst, src) in frame.iter_mut().zip(injected) {
+                    *dst = (*dst + src).clamp(-1.0, 1.0);
+                    peak = peak.max(dst.abs());
                 }
             }
             MIC_LEVEL_PERMILLE.store((peak * 1000.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
@@ -2627,9 +4550,16 @@ fn run_media_loop(
                         if decoder.decode_float(payload, &mut pcm, false).is_ok() {
                             let r_peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
                             REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
+                            push_rx_audio_tap_for_gen(audio_gen_opt, &pcm);
                             push_peer_bridge_audio(slot_idx, &pcm);
-                            if let Ok(mut b) = output_buf.lock() {
-                                b.extend_from_slice(&pcm);
+                            if has_output_stream {
+                                if let Ok(mut b) = output_buf.lock() {
+                                    b.extend_from_slice(&pcm);
+                                    if b.len() > FRAME_SAMPLES * 25 {
+                                        let drop_n = b.len() - FRAME_SAMPLES * 25;
+                                        b.drain(0..drop_n);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2798,8 +4728,8 @@ fn run_media_loop(
     }
     crate::voip_log::line("CALL", "media stop");
 
-    drop(input_stream);
-    drop(output_stream);
+    drop(_input_stream);
+    drop(_output_stream);
 }
 
 /// Reassemble RFC 6184 H.264 RTP payloads (Single NAL 1..23, STAP-A 24, FU-A 28) into Annex-B (`00 00 00 01`) byte stream.

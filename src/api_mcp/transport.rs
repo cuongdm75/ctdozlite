@@ -175,11 +175,18 @@ pub fn request_is_mutating(item: &Value) -> bool {
         | "zalo_wait_for_events"
         | "zalo_search_stickers"
         | "zalo_list_attachments"
-        | "zalo_search_messages" => false,
+        | "zalo_search_messages"
+        | "zalo_call_status"
+        | "zalo_call_list_devices" => false,
         "zalo_get_messages" => args
             .and_then(|a| a.get("sync_remote"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        "zalo_call_capture_frame" => args
+            .and_then(|a| a.get("save_to_disk"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "zalo_call_record_audio" => !matches!(action, None | Some("status")),
         "zalo_accounts" | "zalo_configure_autoreply" => !matches!(action, None | Some("list")),
         "zalo_manage_scheduled" => !matches!(action, Some("list")),
         "zalo_privacy" => !matches!(action, None | Some("status")),
@@ -1313,6 +1320,24 @@ async fn handle_rest_request_inner(
             } else {
                 tool_result_to_http(tools::execute_tool(runtime, "zalo_get_events", &args).await)
             }
+        }
+        ("GET", "/api/v1/calls/status") => {
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_status", &json!({})).await)
+        }
+        ("POST", "/api/v1/calls/start") => {
+            let Ok(args) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_start", &args).await)
+        }
+        ("POST", "/api/v1/calls/answer") => {
+            let Ok(args) = serde_json::from_str::<Value>(body) else {
+                return (400, json!({ "error": "JSON body không hợp lệ" }));
+            };
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_answer", &args).await)
+        }
+        ("POST", "/api/v1/calls/end") => {
+            tool_result_to_http(tools::execute_tool(runtime, "zalo_call_end", &json!({})).await)
         }
         _ => (
             404,

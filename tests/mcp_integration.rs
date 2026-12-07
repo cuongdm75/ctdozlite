@@ -359,11 +359,10 @@ fn stdio_binary_emits_only_valid_jsonrpc_when_started_in_dev_mode() {
 
     let list = responses.iter().find(|r| r["id"] == 2).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 41);
     assert!(tools.iter().any(|t| t["name"] == "zalo_privacy"));
-    assert!(!tools
-        .iter()
-        .any(|t| t["name"].as_str().unwrap_or("").starts_with("zalo_call_")));
+    assert!(tools.iter().any(|t| t["name"] == "zalo_call_start"));
+    assert!(tools.iter().any(|t| t["name"] == "zalo_call_capture_frame"));
 
     let status_call = responses.iter().find(|r| r["id"] == 3).unwrap();
     assert_eq!(status_call["result"]["isError"], false);
@@ -759,6 +758,29 @@ async fn qr_login_rejects_when_invoked_on_single_request_wrapper() {
             "id": 1,
             "method": "tools/call",
             "params": { "name": "zalo_login_qr_start", "arguments": {} }
+        }),
+        "",
+        &None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["result"]["isError"], true);
+    assert!(res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("single-request"));
+}
+
+#[tokio::test]
+async fn call_start_rejects_when_invoked_on_single_request_wrapper() {
+    let sess = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let res = handle_mcp_request_bound(
+        &sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "zalo_call_start", "arguments": { "partner_id": "u1" } }
         }),
         "",
         &None,
@@ -1551,6 +1573,19 @@ async fn http_app_lock_blocks_rest_with_423_and_cuts_off_live_sse_stream() {
     .await;
     assert_eq!(st_rest, 423, "REST must return 423 when App Lock enabled");
     assert!(body_rest.contains("app_locked:"));
+
+    let (st_calls, _, body_calls) = send_http(
+        h.addr,
+        &format!(
+            "GET /api/v1/calls/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer tok-e2e\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_calls, 423,
+        "/api/v1/calls/status must return 423 when App Lock enabled"
+    );
+    assert!(body_calls.contains("app_locked:"));
 
     let (st_sse_new, _, _) = send_http(
         h.addr,

@@ -1,6 +1,6 @@
 # Hướng dẫn MCP Server & REST API cho AI Agent (`ctdozlite`)
 
-`ctdozlite` tích hợp sẵn một máy chủ **Model Context Protocol (MCP)** hoàn chỉnh bằng Pure-Rust, hỗ trợ cả **stdio JSON-RPC 2.0** (`--mcp`, kèm chế độ khóa từng hội thoại `--thread <ID>`) và **Streamable HTTP / SSE / Local REST API** (`--api-port <PORT>` + `--api-only`). AI Agent (Claude Desktop, Cursor, Claude Code hoặc agent tự xây dựng) có thể sử dụng đầy đủ chức năng Zalo: đăng nhập QR, đọc/nhận/gửi tin nhắn thời gian thực, tìm kiếm tiếng Việt không dấu kèm ngữ cảnh, gửi/tải tệp và hình ảnh (có MCP image vision với bảo vệ SSRF/sandbox), hẹn giờ và auto-reply theo từng tài khoản — đồng thời tuân thủ khóa ứng dụng (**App Lock**).
+`ctdozlite` tích hợp sẵn một máy chủ **Model Context Protocol (MCP)** hoàn chỉnh bằng Pure-Rust, hỗ trợ cả **stdio JSON-RPC 2.0** (`--mcp`, kèm chế độ khóa từng hội thoại `--thread <ID>`) và **Streamable HTTP / SSE / Local REST API** (`--api-port <PORT>` + `--api-only`). AI Agent (Claude Desktop, Cursor, Claude Code hoặc agent tự xây dựng) có thể sử dụng đầy đủ chức năng Zalo: đăng nhập QR, đọc/nhận/gửi tin nhắn thời gian thực, tìm kiếm tiếng Việt không dấu kèm ngữ cảnh, gửi/tải tệp và hình ảnh (có MCP image vision với bảo vệ SSRF/sandbox), gọi thoại/video (phát TTS, thu âm STT, chụp khung hình PNG), hẹn giờ và auto-reply theo từng tài khoản — đồng thời tuân thủ khóa ứng dụng (**App Lock**).
 
 ---
 
@@ -106,6 +106,7 @@ ctdozlite --data-dir ~/.local/share/ctdozlite --api-port 17890 --api-only
   - `POST /api/v1/messages/send` (hoặc `/api/v1/send`)
   - `POST /api/v1/files/send`, `GET /api/v1/attachments`, `POST /api/v1/files/download`
   - `GET /api/v1/events` *(hỗ trợ `?since_cursor=...&timeout_ms=...`; trả về `next_cursor` an toàn để phân trang)*
+  - `GET /api/v1/calls/status`, `POST /api/v1/calls/start`, `POST /api/v1/calls/answer`, `POST /api/v1/calls/end`
   - `POST /api/v1/messages/schedule`, `GET /api/v1/scheduled`, `DELETE /api/v1/scheduled/{id}`
   - `GET/POST/DELETE /api/v1/autoreply` *(lưu riêng theo từng UIN tại `accounts/<uin>_autoreply_rules.json`)*, `GET/POST /api/v1/export` *(truyền `thread_id` + `format=json|md` + `limit` — mặc định `500`, tối đa `5000` tin nhắn mới nhất, không hỗ trợ phân trang lịch sử hay gắn cờ cắt bớt nên không dùng làm bản sao lưu đầy đủ cho hội thoại >5.000 tin; để xuất cấp tài khoản, hãy bỏ qua `thread_id` (ví dụ `GET /api/v1/export`) hoặc truyền `"thread_id": null` trong JSON body — không truyền `?thread_id=` hay chuỗi rỗng vì sẽ trả về `400`; khi đó endpoint xuất tối đa 50 hội thoại gần nhất kèm tối đa 50 tin nhắn mới nhất cho mỗi hội thoại, lịch hẹn chờ và auto-reply — không gồm toàn bộ lịch sử tin nhắn; khi bật `--thread`, xuất cấp tài khoản lọc danh sách hội thoại và tin hẹn chờ về đúng hội thoại đã gắn và luôn trả về mảng `autoreply_rules` rỗng ngay cả khi có rule trên đĩa)*
 
@@ -118,19 +119,19 @@ Mặc định các thao tác ghi vào hội thoại có thể chạy trừ khi b
 | Cờ CLI | Biến môi trường | Mặc định | Tác dụng |
 |---|---|---|---|
 | `--mcp` | — | Tắt | Chạy MCP JSON-RPC 2.0 qua `stdin`/`stdout` (toàn bộ log đẩy sang `stderr`) |
-| `--thread <ID>` | — | Không giới hạn | Giới hạn phạm vi `--mcp` vào một `thread_id` có kiểm tra kiểu `is_group` (tắt tìm kiếm toàn cục, tra cứu SĐT, `zalo_accounts`, QR login, auto-reply) |
-| `--mcp-no-bg-sync` | `CTDOZLITE_MCP_NO_BG_SYNC` | `false` | Tắt vòng đồng bộ nền WebSocket/polling/scheduler khi chạy headless (`--mcp` / `--api-only`) |
+| `--thread <ID>` | — | Không giới hạn | Giới hạn phạm vi `--mcp` vào một `thread_id` có kiểm tra kiểu `is_group` (tắt tìm kiếm toàn cục, tra cứu SĐT, `zalo_accounts`, QR login, auto-reply; ẩn/lọc sự kiện và trạng thái cuộc gọi khác hội thoại) |
+| `--mcp-no-bg-sync` | `CTDOZLITE_MCP_NO_BG_SYNC` | `false` | Tắt vòng đồng bộ nền WebSocket/VoIP/polling/scheduler khi chạy headless (`--mcp` / `--api-only`) |
 | `--api-port <PORT>` | `CTDOZLITE_API_PORT` | Tắt | Mở HTTP REST + Streamable HTTP (`/mcp`) + SSE tại `127.0.0.1:<PORT>` |
-| `--api-only` | — | Tắt | Chạy chế độ daemon headless không mở GUI/TUI, kích hoạt đồng bộ nền WebSocket/Scheduler |
-| `--mcp-read-only` | `CTDOZLITE_MCP_READ_ONLY` | `false` | Chặn toàn bộ thao tác ghi/đồng bộ mạng (`zalo_send_*`, `zalo_get_messages(sync_remote=true)`, `zalo_sync_messages`, `zalo_download_file`, hẹn giờ, auto-reply, quyền riêng tư, xóa/thu hồi) |
-| `--mcp-allow-threads <CSV>` | `CTDOZLITE_MCP_ALLOW_THREADS` | Không giới hạn | Giới hạn danh sách `thread_id` được phép đọc/ghi/tìm kiếm (chuẩn hóa `g123` / `group_123` theo `is_group`; từ chối chuỗi rỗng) |
-| `--mcp-download-dir <PATH>` | `CTDOZLITE_MCP_DOWNLOAD_DIR` | `~/Downloads/Zalo Received Files` | Thư mục sandbox bắt buộc cho tải tệp (`zalo_download_file` chặn SSRF IP nội bộ/loopback/metadata, không tự follow redirect, chỉ gắn cookie/Referer cho host Zalo HTTPS tin cậy) |
-| `--mcp-upload-dir <PATHS>` | `CTDOZLITE_MCP_UPLOAD_DIRS` | **Rỗng (Fail-closed)** | Danh sách thư mục gốc được phép đọc `file_path` khi gửi tệp (Windows tách bằng `;`, POSIX tách bằng `,`; mặc định từ chối mọi `file_path`; luôn chặn `session.json`, `accounts/`, `*.db*`, `app_lock.json`, `*autoreply_rules*.json`) |
+| `--api-only` | — | Tắt | Chạy chế độ daemon headless không mở GUI/TUI, kích hoạt đồng bộ nền WebSocket/VoIP/Scheduler |
+| `--mcp-read-only` | `CTDOZLITE_MCP_READ_ONLY` | `false` | Chặn toàn bộ thao tác ghi/gọi/đồng bộ mạng (`zalo_send_*`, `zalo_get_messages(sync_remote=true)`, `zalo_sync_messages`, `zalo_download_file`, `zalo_call_start`/`answer`/`end`/`set_media`/`send_audio`/`record_audio(start\|snapshot\|stop\|retry)`, `zalo_call_capture_frame(save_to_disk=true)`, hẹn giờ, auto-reply, quyền riêng tư, xóa/thu hồi) |
+| `--mcp-allow-threads <CSV>` | `CTDOZLITE_MCP_ALLOW_THREADS` | Không giới hạn | Giới hạn danh sách `thread_id` được phép đọc/ghi/gọi/tìm kiếm (chuẩn hóa `g123` / `group_123` theo `is_group`; từ chối chuỗi rỗng) |
+| `--mcp-download-dir <PATH>` | `CTDOZLITE_MCP_DOWNLOAD_DIR` | `~/Downloads/Zalo Received Files` | Thư mục sandbox bắt buộc cho tải tệp (`zalo_download_file` chặn SSRF IP nội bộ/loopback/metadata, không tự follow redirect, chỉ gắn cookie/Referer cho host Zalo HTTPS tin cậy), ảnh chụp `zalo_call_capture_frame(save_to_disk=true)` và tệp WAV `zalo_call_record_audio` |
+| `--mcp-upload-dir <PATHS>` | `CTDOZLITE_MCP_UPLOAD_DIRS` | **Rỗng (Fail-closed)** | Danh sách thư mục gốc được phép đọc `file_path` cho `zalo_send_file`, `zalo_call_send_audio(file_path)` và `virtual_video_path` (Windows tách bằng `;`, POSIX tách bằng `,`; mặc định từ chối mọi `file_path`; luôn chặn `session.json`, `accounts/`, `*.db*`, `app_lock.json`, `*autoreply_rules*.json`; decoder FFmpeg ép `-protocol_whitelist file`) |
 | — | `CTDOZLITE_API_TOKEN` | Bắt buộc cho HTTP | Token Bearer bắt buộc trên máy chủ HTTP REST/MCP/SSE |
 
 ---
 
-## 5. Danh mục 32 MCP Tools
+## 5. Danh mục 41 MCP Tools
 
 ### Phiên & Tài khoản (5 tools)
 | Tool | Mô tả |
@@ -184,6 +185,19 @@ Mặc định các thao tác ghi vào hội thoại có thể chạy trừ khi b
 |---|---|
 | `zalo_search_messages` | Tìm kiếm toàn văn **tiếng Việt không dấu** (cả nội dung, người gửi, tên tệp), lọc `thread_id`/`sender`/`msg_type`/`is_outgoing`/`from_ts`/`to_ts`, kèm ngữ cảnh `context_before`/`context_after` và phân trang |
 
+### Cuộc Gọi Thoại / Video & AI Media I/O (9 tools)
+| Tool | Mô tả |
+|---|---|
+| `zalo_call_start` | Bắt đầu cuộc gọi thoại hoặc video (1-1 hoặc nhóm), hỗ trợ `virtual_audio_only=true` chạy headless |
+| `zalo_call_answer` | Nghe máy hoặc từ chối cuộc gọi đến (`accept=true/false`, `virtual_audio_only`) |
+| `zalo_call_end` | Kết thúc hoặc hủy cuộc gọi hiện tại |
+| `zalo_call_status` | Trạng thái cuộc gọi, độ dài hàng đợi phát TTS (`tx_queue_ms`), bộ đệm ghi STT và các luồng video sẵn có |
+| `zalo_call_set_media` | Bật/tắt mic/camera, chỉnh gain, đổi thiết bị, bật/tắt `virtual_audio_only`, đặt nguồn camera ảo `virtual_video_path` *(yêu cầu `--mcp-upload-dir`)* |
+| `zalo_call_list_devices` | Liệt kê thiết bị mic/loa/camera hệ thống và trạng thái `ffmpeg` |
+| `zalo_call_send_audio` | Xếp hàng phát tệp WAV/`file_path` *(yêu cầu `--mcp-upload-dir`)* hoặc `audio_base64` từ TTS vào luồng thoại đi của cuộc gọi (`play` / `clear`) |
+| `zalo_call_record_audio` | Thu âm thanh nhận từ đầu bên kia ra WAV 16 kHz mono cho STT (`start` / `snapshot` / `stop` / `retry` / `status`) |
+| `zalo_call_capture_frame` | Chụp khung hình video `remote`/`remote_1`/`local` dạng PNG (trả khối MCP `image`, tùy chọn `save_to_disk=true` yêu cầu quyền ghi) |
+
 ### Tự Động Hóa & Quyền Riêng Tư (4 tools)
 | Tool | Mô tả |
 |---|---|
@@ -197,13 +211,14 @@ Mặc định các thao tác ghi vào hội thoại có thể chạy trừ khi b
 ## 6. MCP Resources, Resource Templates & Prompts
 
 ### Resources tĩnh (`resources/list`) & Subscriptions
-- `zalo://status` — Trạng thái đăng nhập, DB, guardrails
+- `zalo://status` — Trạng thái đăng nhập, DB, cuộc gọi, guardrails
 - `zalo://threads` — Danh sách hội thoại đã lưu (mảng JSON; trả `[]` khi chưa đăng nhập)
 - `zalo://inbox/events` — Bộ đệm sự kiện gần nhất
+- `zalo://calls/active` — Trạng thái cuộc gọi và hàng đợi âm thanh/hình ảnh AI
 - `zalo://scheduled` — Tin nhắn hẹn giờ đang chờ
 - `zalo://autoreply` — Quy tắc tự động trả lời *(không khả dụng khi bật `--thread <ID>`)*
 
-Hỗ trợ `resources/subscribe` và `resources/unsubscribe` cho cả **stdio** lẫn **SSE (`GET /mcp`)**; server sẽ phát `notifications/resources/updated` khi nhận sự kiện tương ứng (`zalo://status`, `zalo://threads`, `zalo://threads/{id}/*`, `zalo://inbox/events`, `zalo://scheduled` và `zalo://autoreply`).
+Hỗ trợ `resources/subscribe` và `resources/unsubscribe` cho cả **stdio** lẫn **SSE (`GET /mcp`)**; server sẽ phát `notifications/resources/updated` khi nhận sự kiện tương ứng (`zalo://status`, `zalo://threads`, `zalo://threads/{id}/*`, `zalo://inbox/events`, `zalo://calls/active`, `zalo://scheduled` và `zalo://autoreply`).
 
 ### Resource Templates (`resources/templates/list`)
 - `zalo://threads/{thread_id}/messages` — Đọc lịch sử tin nhắn hội thoại `thread_id`
@@ -214,3 +229,22 @@ Hỗ trợ `resources/subscribe` và `resources/unsubscribe` cho cả **stdio** 
 - `zalo_draft_reply` (`thread_id`, `tone`, `goal`) — Soạn 2 phương án phản hồi để duyệt trước khi gửi
 - `zalo_search_and_answer` (`query`, `thread_id`) — Tra cứu lịch sử tin nhắn và tổng hợp câu trả lời có trích dẫn
 - `zalo_triage_unread` (`max_threads`) — Phân loại mức độ ưu tiên các hội thoại chưa đọc
+
+---
+
+## 7. Hướng dẫn AI Voice & Video Call (Headless Workflow)
+
+`ctdozlite` cho phép AI Agent thực hiện cuộc gọi Zalo mà **không cần card âm thanh vật lý hay webcam thật** (phù hợp môi trường server / container Linux):
+
+1. **Khởi tạo / Nhận cuộc gọi ở chế độ âm thanh ảo:**
+   - Gọi `zalo_call_start` với `virtual_audio_only: true` (hoặc `zalo_call_answer` khi nhận sự kiện `call_incoming` từ `zalo_wait_for_events` / SSE).
+   - Hệ thống vẫn chạy đầy đủ vòng lặp RTP/SRTP/Opus 20ms trên nhịp đồng hồ chuẩn mà không lỗi nếu thiếu thiết bị `cpal`.
+2. **Phát lời nói AI (TTS -> Zalo Call):**
+   - AI TTS xuất âm thanh (khuyến nghị định dạng WAV PCM 16 kHz mono; định dạng WAV tần số/kênh khác được giải mã và resample bằng Pure-Rust với kiểm tra giới hạn header/chunk, các codec khác như MP3/OGG cần `ffmpeg` với `-protocol_whitelist file` và timeout 30s).
+   - Gọi `zalo_call_send_audio` với `action: "play"` và `file_path` *(chỉ trong thư mục cho phép bởi `--mcp-upload-dir`)* hoặc `audio_base64`. Âm thanh được trộn mượt mà vào luồng Opus gửi đi.
+3. **Nghe người dùng nói (Zalo Call -> STT):**
+   - Gọi `zalo_call_record_audio` với `action: "start"` ngay khi cuộc gọi kết nối.
+   - Gọi định kỳ `action: "snapshot"` (`clear: true`), `action: "stop"`, hoặc `action: "retry"` nếu ghi đĩa thất bại để lấy tệp `.wav` 16 kHz mono trong `--mcp-download-dir` chuẩn cho Whisper / mô hình STT.
+4. **Nhìn & Phát hình ảnh trong Video Call:**
+   - Khi nhận/gọi với `is_video: true`, gọi `zalo_call_capture_frame` (`source: "remote"`) để nhận ngay ảnh PNG qua MCP `image` block cho AI Vision phân tích (đặt `save_to_disk: true` nếu muốn lưu vào `--mcp-download-dir`, yêu cầu không bật `--mcp-read-only`).
+   - Để phát hình ảnh hoặc video lặp làm camera ảo gửi sang đầu bên kia, gọi `zalo_call_set_media` với `virtual_video_path` *(thuộc `--mcp-upload-dir`, giải mã qua `ffmpeg` với `-protocol_whitelist file`)*.

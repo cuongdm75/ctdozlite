@@ -327,7 +327,13 @@ fn list_static_resources() -> Vec<Value> {
         json!({
             "uri": "zalo://inbox/events",
             "name": "Dòng sự kiện thời gian thực",
-            "description": "Các sự kiện mới nhất trong bộ đệm vòng (tin nhắn đến, file_done, lịch hẹn, trạng thái)",
+            "description": "Các sự kiện mới nhất trong bộ đệm vòng (tin nhắn đến, file_done, cuộc gọi, trạng thái)",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "zalo://calls/active",
+            "name": "Trạng thái cuộc gọi VoIP/Video",
+            "description": "Thông tin cuộc gọi hiện tại, hàng đợi phát âm thanh TTS và bộ đệm ghi âm STT",
             "mimeType": "application/json",
         }),
         json!({
@@ -422,7 +428,11 @@ async fn validate_subscription_uri(runtime: &McpRuntime, uri: &str) -> Result<()
     }
     if matches!(
         uri,
-        "zalo://status" | "zalo://threads" | "zalo://inbox/events" | "zalo://scheduled"
+        "zalo://status"
+            | "zalo://threads"
+            | "zalo://inbox/events"
+            | "zalo://calls/active"
+            | "zalo://scheduled"
     ) {
         return Ok(());
     }
@@ -526,6 +536,11 @@ async fn read_resource(runtime: &Arc<McpRuntime>, uri: &str) -> Result<Value, (i
                 "count": events.len(),
                 "events": events,
             }))
+        }
+        "zalo://calls/active" => {
+            let call_res =
+                super::tools::execute_tool(runtime, "zalo_call_status", &json!({})).await;
+            Ok(call_res.json_payload)
         }
         "zalo://scheduled" => {
             let ctx = runtime.snapshot_session_context().await;
